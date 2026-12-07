@@ -1,23 +1,54 @@
 name: 매일 보안 뉴스 텔레그램 전송
 
+# 운영 기간: 2026-12-08 ~ 2026-12-14 (KST), 7일간만 전송한다.
+# 마지막 날 전송 후 이 워크플로를 스스로 비활성화한다.
+# 다시 쓰려면 아래 START_DATE/END_DATE를 바꾸고 Actions 탭에서 워크플로를 Enable 하면 된다.
+
 on:
   schedule:
     # 매일 09:00 UTC = 18:00 KST
     - cron: "0 9 * * *"
   workflow_dispatch: # Actions 탭에서 수동 실행
 
+permissions:
+  contents: read
+  actions: write # 기간이 끝나면 워크플로 비활성화
+
+env:
+  START_DATE: "2026-12-08"
+  END_DATE: "2026-12-14"
+
 jobs:
   send-news:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: 운영 기간 확인
+        id: period
+        run: |
+          TODAY=$(TZ=Asia/Seoul date +%F)
+          echo "today=$TODAY" >> "$GITHUB_OUTPUT"
+          if [[ "$TODAY" < "$START_DATE" || "$TODAY" > "$END_DATE" ]]; then
+            echo "운영 기간($START_DATE ~ $END_DATE)이 아니라 전송하지 않습니다. (오늘: $TODAY)"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+          # 마지막 날이거나 지났으면 이번 실행 뒤 워크플로를 끈다
+          if [[ ! "$TODAY" < "$END_DATE" ]]; then
+            echo "disable=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.period.outputs.run == 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.period.outputs.run == 'true'
         with:
           python-version: "3.12"
 
       - name: 뉴스 수집 후 텔레그램 전송
+        if: steps.period.outputs.run == 'true'
         working-directory: "뉴스 크롤링"
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -25,3 +56,11 @@ jobs:
           # 담당자 이름: Settings → Secrets and variables → Actions → Variables에 REPORTER_NAME 등록 (없으면 ㅇㅇㅇ)
           REPORTER_NAME: ${{ vars.REPORTER_NAME }}
         run: python news_bot.py
+
+      - name: 기간 종료 시 워크플로 비활성화
+        if: always() && steps.period.outputs.disable == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "운영 기간이 끝나 워크플로를 비활성화합니다."
+          gh workflow disable daily-news.yml -R "$GITHUB_REPOSITORY"
