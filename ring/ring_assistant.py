@@ -5,7 +5,8 @@
 - 사용 예) "링, 오늘 일정 정리해줘"  또는  "링" → (삐) → "이메일 초안 써줘"
 
 모드:
-  app  : Claude 데스크톱 앱을 열고 명령을 입력창에 붙여넣어 전송 (기본값)
+  terminal : 새 터미널 창에서 Claude Code(`claude`)를 열고 맨 앞으로 가져옴 (기본값)
+  app  : Claude 데스크톱 앱을 열고 명령을 입력창에 붙여넣어 전송
   code : Claude Code CLI(`claude -p`)로 명령을 실행하고 결과를 읽어줌
 """
 import argparse
@@ -18,14 +19,27 @@ import time
 
 import speech_recognition as sr
 
-WAKE_WORDS = ["링", "ring", "링아", "링야", "링링"]
+WAKE_WORDS = ["링", "ring", "링아", "링야", "링링", "린", "링크"]
 LANG = "ko-KR"
 SYSTEM = platform.system()  # "Windows", "Darwin"(macOS), "Linux"
 
 
 # ---------------- 음성 출력 ----------------
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ring.log")
+
+
+def log(msg: str):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
 def speak(text: str):
-    print(f"[링] {text}")
+    log(f"[링] {text}")
     try:
         if SYSTEM == "Darwin":
             subprocess.run(["say", "-v", "Yuna", text], check=False)
@@ -62,7 +76,10 @@ def listen(recognizer, mic, timeout=None, phrase_limit=8):
             return ""
     try:
         return recognizer.recognize_google(audio, language=LANG).strip()
-    except (sr.UnknownValueError, sr.RequestError):
+    except sr.UnknownValueError:
+        return ""  # 말소리가 아니었거나 알아듣지 못함 (흔하므로 기록하지 않음)
+    except sr.RequestError as e:
+        log(f"(음성 인식 서버 오류) {e!r}")  # 인터넷 끊김 등 → 링이 아예 못 듣는 원인
         return ""
 
 
@@ -142,6 +159,79 @@ def send_to_claude_app(command: str, wait: float):
     pyautogui.press("enter")
 
 
+# ---------------- 터미널 + Claude Code ----------------
+TERMINAL_TITLE = "Claude (링)"
+
+
+def _unlock_foreground():
+    """백그라운드 프로세스도 새 창을 맨 앞으로 올릴 수 있게 Alt 키를 한 번 눌렀다 뗌.
+    (Windows는 사용자 입력이 없던 프로세스가 창을 앞으로 가져오는 것을 막음)"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
+        user32.keybd_event(VK_MENU, 0, 0, 0)
+        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+    except Exception as e:
+        log(f"(포커스 준비 실패) {e!r}")
+
+
+def _bring_to_front(title: str, timeout: float = 8.0) -> bool:
+    """제목이 title인 창이 뜰 때까지 기다렸다가 맨 앞으로 가져옴."""
+    try:
+        import ctypes
+        import pygetwindow as gw
+        user32 = ctypes.windll.user32
+    except Exception as e:
+        log(f"(창 찾기 불가) {e!r}")
+        return False
+    end = time.time() + timeout
+    while time.time() < end:
+        wins = [w for w in gw.getWindowsWithTitle(title) if w.title.strip() == title]
+        if wins:
+            w = wins[-1]
+            try:
+                if w.isMinimized:
+                    w.restore()
+                _unlock_foreground()
+                user32.ShowWindow(w._hWnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(w._hWnd)
+            except Exception as e:
+                log(f"(창 앞으로 가져오기 실패) {e!r}")
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def open_terminal(command: str = ""):
+    """항상 '새 창'으로 Windows Terminal(없으면 콘솔)을 열어 claude 실행하고 맨 앞으로 가져옴.
+    명령이 있으면 첫 프롬프트로 전달."""
+    exe = shutil.which("claude") or os.path.expanduser(r"~\.local\bin\claude.exe")
+    shell = shutil.which("pwsh") or "powershell"
+    claude_cmd = f"& '{exe}'"
+    if command:
+        claude_cmd += " '" + command.replace("'", "''") + "'"
+    home = os.path.expanduser("~")
+    wt = shutil.which("wt")
+    _unlock_foreground()
+    if wt:
+        # -w new: 기존 터미널 창에 탭으로 붙지 않고 항상 새 창으로 열기
+        # --title + --suppressApplicationTitle: 창 제목을 고정해서 찾아 앞으로 가져올 수 있게 함
+        subprocess.Popen([wt, "-w", "new", "new-tab", "-d", home,
+                          "--title", TERMINAL_TITLE, "--suppressApplicationTitle",
+                          shell, "-NoExit", "-Command", claude_cmd])
+    else:
+        subprocess.Popen([shell, "-NoExit", "-Command",
+                          f"$Host.UI.RawUI.WindowTitle='{TERMINAL_TITLE}'; {claude_cmd}"],
+                         cwd=home, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    log(f"(터미널 실행) {claude_cmd}")
+    if _bring_to_front(TERMINAL_TITLE):
+        log("(창 표시) 새 창을 맨 앞으로 가져왔어요")
+    else:
+        log("(창 표시 실패) 새 창을 찾지 못했어요")
+
+
 # ---------------- Claude Code CLI ----------------
 def run_claude_code(command: str, workdir: str, permission_mode: str):
     exe = shutil.which("claude")
@@ -158,32 +248,78 @@ def run_claude_code(command: str, workdir: str, permission_mode: str):
     speak(answer[:300] if answer else "완료했어요.")
 
 
+# ---------------- 상시 대기 지원 ----------------
+_MUTEX = None
+
+
+def already_running() -> bool:
+    """Windows 뮤텍스로 링이 이미 떠 있는지 확인 (감시 작업이 중복 실행해도 하나만 남김)."""
+    global _MUTEX
+    if SYSTEM != "Windows":
+        return False
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    _MUTEX = kernel32.CreateMutexW(None, False, "Local\\RingVoiceAssistant")
+    return kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+
+
+def open_microphone(recognizer):
+    """마이크가 준비될 때까지(부팅 직후, 절전 복귀 등) 재시도."""
+    delay = 2
+    while True:
+        try:
+            mic = sr.Microphone()
+            with mic as source:
+                recognizer.adjust_for_ambient_noise(source, duration=1)
+            return mic
+        except Exception as e:
+            log(f"(마이크 준비 실패, {delay}초 뒤 재시도) {e!r}")
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+
+
 # ---------------- 메인 루프 ----------------
 def main():
     p = argparse.ArgumentParser(description="'링' 호출어 음성 비서")
-    p.add_argument("--mode", choices=["app", "code"], default="app")
+    p.add_argument("--mode", choices=["terminal", "app", "code"], default="terminal")
     p.add_argument("--wait", type=float, default=3.0, help="앱 실행 후 대기 시간(초)")
     p.add_argument("--workdir", default=os.path.expanduser("~"), help="code 모드 작업 폴더")
     p.add_argument("--permission-mode", default="acceptEdits",
                    help="code 모드 권한: default / acceptEdits / bypassPermissions")
     args = p.parse_args()
 
+    if already_running():
+        print("링이 이미 실행 중이에요.")
+        return 0
+
+    log(f"시작 (mode={args.mode})")
     recognizer = sr.Recognizer()
     recognizer.dynamic_energy_threshold = True
-    mic = sr.Microphone()
-    with mic as source:
-        print("주변 소음 측정 중...")
-        recognizer.adjust_for_ambient_noise(source, duration=1)
+    print("주변 소음 측정 중...")
+    mic = open_microphone(recognizer)
 
     speak("링이 준비됐어요. 링이라고 불러주세요.")
+    errors = 0
     while True:
         try:
             heard = listen(recognizer, mic)
+            errors = 0
             if not heard:
                 continue
-            print(f"(들림) {heard}")
+            log(f"(들림) {heard}")
             woke, command = split_wake_word(heard)
             if not woke:
+                log("(호출어 아님) 무시")
+                continue
+            log(f"(호출됨) 명령={command!r}")
+
+            if args.mode == "terminal":  # "링" → 바로 새 터미널 창 열기
+                beep()
+                if command.replace(" ", "") in ("종료", "그만", "꺼져", "끝"):
+                    speak("링을 종료할게요.")
+                    break
+                speak("네, 클로드 열게요.")
+                open_terminal(command)
                 continue
 
             if not command:  # "링"만 부른 경우 → 명령을 이어서 받음
@@ -206,7 +342,21 @@ def main():
                 run_claude_code(command, args.workdir, args.permission_mode)
         except KeyboardInterrupt:
             break
+        except Exception as e:
+            log(f"(오류) {e!r}")
+            errors += 1
+            if errors >= 3:  # 마이크 연결이 끊긴 경우(절전 복귀, 장치 변경) → 다시 연결
+                log("(마이크 재연결)")
+                mic = open_microphone(recognizer)
+                errors = 0
+            time.sleep(1)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        # 창 없이(pythonw) 실행되면 오류가 화면에 안 보이므로 로그에 남김
+        import traceback
+        log("(치명적 오류)\n" + traceback.format_exc())
+        raise
