@@ -19,6 +19,8 @@ import time
 
 import speech_recognition as sr
 
+TRUSTED_DIR = r"C:\Program Files\PowerShell\7"
+CALL_ONLY = {"나와", "나와줘", "나와봐", "나와라", "나와요", "열어", "열어줘", "클로드열어", "클로드나와"}
 WAKE_WORDS = ["링", "ring", "링아", "링야", "링링", "린", "링크", "닝", "잉아", "리잉", "rin", "linq", "link"]
 LANG = "ko-KR"
 SYSTEM = platform.system()  # "Windows", "Darwin"(macOS), "Linux"
@@ -237,7 +239,9 @@ def open_terminal(command: str = ""):
         claude_cmd += " '" + command.replace("'", "''") + "'"
     # 표식 변수 + claude 종료 후 exit 0 → 터미널 창이 정상 종료로 닫힘
     claude_cmd = f"${SESSION_MARK}=1; {claude_cmd}; exit 0"
-    home = os.path.expanduser("~")
+    # 이미 "이 폴더 신뢰함"이 저장된 폴더에서 열어 신뢰 확인 창이 안 뜨게 함
+    # (홈 폴더는 Claude Code가 신뢰를 저장하지 않아서 매번 물어봄)
+    home = TRUSTED_DIR if os.path.isdir(TRUSTED_DIR) else os.path.expanduser("~")
     wt = shutil.which("wt")
     _unlock_foreground()
     if wt:
@@ -362,6 +366,10 @@ def main():
                     speak("닫을 클로드 창이 없어요.")
                 continue
             woke, command = split_wake_word(heard)
+            if not woke and heard.replace(" ", "").rstrip(".!?~") in CALL_ONLY:
+                woke, command = True, ""  # "링"이 묻혀서 "나와"만 들린 경우
+            if command.replace(" ", "").rstrip(".!?~") in CALL_ONLY:
+                command = ""  # "링, 나와" → 그냥 클로드만 열기 (프롬프트로 넘기지 않음)
             if not woke:
                 log("(호출어 아님) 무시")
                 continue
