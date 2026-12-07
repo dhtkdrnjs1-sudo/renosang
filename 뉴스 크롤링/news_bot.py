@@ -20,6 +20,7 @@ import random
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -114,11 +115,20 @@ class Cluster:
 # ---------------------------------------------------------------- 수집
 
 
-def http_get(url: str, timeout: int = 20) -> str:
+def http_get(url: str, timeout: int = 20, retries: int = 3) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        charset = resp.headers.get_content_charset() or "utf-8"
-        return resp.read().decode(charset, errors="replace")
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                charset = resp.headers.get_content_charset() or "utf-8"
+                return resp.read().decode(charset, errors="replace")
+        except urllib.error.HTTPError as e:
+            # 요청이 많다(429)거나 서버 오류면 잠시 쉬었다가 다시 시도
+            if e.code in (429, 500, 502, 503) and attempt < retries - 1:
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError("unreachable")
 
 
 def clean_text(s: str) -> str:
