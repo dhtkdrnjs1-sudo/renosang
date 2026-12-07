@@ -10,8 +10,10 @@
   code : Claude Code CLI(`claude -p`)로 명령을 실행하고 결과를 읽어줌
 """
 import argparse
+import json
 import os
 import platform
+import random
 import shutil
 import subprocess
 import sys
@@ -20,14 +22,18 @@ import time
 import speech_recognition as sr
 
 TRUSTED_DIR = r"C:\Program Files\PowerShell\7"
-CALL_ONLY = {"나와", "나와줘", "나와봐", "나와라", "나와요", "열어", "열어줘", "클로드열어", "클로드나와"}
-WAKE_WORDS = ["링", "ring", "링아", "링야", "링링", "린", "링크", "닝", "잉아", "리잉", "rin", "linq", "link"]
 LANG = "ko-KR"
+HERE = os.path.dirname(os.path.abspath(__file__))
+PHRASES_PATH = os.path.join(HERE, "phrases.json")          # 기본 호출/종료 문구 (직접 고쳐도 됨)
+LEARNED_PATH = os.path.join(HERE, "learned_phrases.json")  # 링이 스스로 배운 문구 (자동 갱신)
+PROMOTE_AT = 2        # 인식 못 한 말이 호출/종료 직전에 이만큼 반복되면 그 말도 배움
+CANDIDATE_WINDOW = 12  # 호출/종료 몇 초 전까지의 못 알아들은 말을 후보로 볼지
+MAX_LEARN_LEN = 10    # 이보다 긴 문장은 배우지 않음 (명령문까지 배우는 것 방지)
 SYSTEM = platform.system()  # "Windows", "Darwin"(macOS), "Linux"
 
 
 # ---------------- 음성 출력 ----------------
-LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ring.log")
+LOG_PATH = os.path.join(HERE, "ring.log")
 
 
 def log(msg: str):
@@ -70,44 +76,169 @@ def beep():
 
 
 # ---------------- 음성 인식 ----------------
-def listen(recognizer, mic, timeout=None, phrase_limit=8):
+def listen_all(recognizer, mic, timeout=None, phrase_limit=8):
+    """들은 말의 인식 후보 목록을 반환 (못 알아들으면 빈 목록)."""
     with mic as source:
         try:
             audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=phrase_limit)
         except sr.WaitTimeoutError:
-            return ""
+            return []
     try:
-        # 후보 여러 개를 받아서, 그중 호출어로 시작하는 게 있으면 그걸 채택
-        # ("링"처럼 짧은 말은 1순위가 엉뚱하게 나오는 경우가 많음)
+        # 후보 여러 개를 받음 ("링"처럼 짧은 말은 1순위가 엉뚱하게 나오는 경우가 많음)
         result = recognizer.recognize_google(audio, language=LANG, show_all=True)
         alts = [a.get("transcript", "").strip() for a in (result or {}).get("alternative", []) if isinstance(result, dict)]
         alts = [a for a in alts if a]
         if not alts:
             log("(못 알아들음)")
-            return ""
-        for a in alts:
-            if split_wake_word(a)[0]:
-                if a != alts[0]:
-                    log(f"(후보에서 호출어 발견) {alts}")
-                return a
-        return alts[0]
+        return alts
     except sr.UnknownValueError:
         log("(못 알아들음)")
-        return ""
+        return []
     except sr.RequestError as e:
         log(f"(음성 인식 서버 오류) {e!r}")  # 인터넷 끊김 등 → 링이 아예 못 듣는 원인
-        return ""
+        return []
 
 
-def split_wake_word(text: str):
-    """문장이 호출어로 시작하면 (True, 나머지 명령) 반환."""
-    t = text.strip()
-    low = t.lower()
-    for w in sorted(WAKE_WORDS, key=len, reverse=True):
-        if low.startswith(w):
-            rest = t[len(w):].lstrip(" ,.!?~")
-            return True, rest
-    return False, ""
+def listen(recognizer, mic, timeout=None, phrase_limit=8):
+    alts = listen_all(recognizer, mic, timeout, phrase_limit)
+    return alts[0] if alts else ""
+
+
+# ---------------- 호출/종료 문구 기억 ----------------
+def norm(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch not in " ,.!?~'\"")
+
+
+def _load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except Exception as e:
+        log(f"({os.path.basename(path)} 읽기 실패) {e!r}")
+        return default
+
+
+class Phrases:
+    """phrases.json(기본) + learned_phrases.json(배운 말)을 관리.
+    파일이 바뀌면 다시 읽으므로 링 실행 중에 고쳐도 바로 반영됨."""
+
+    def __init__(self):
+        self._mtime = None
+        self.base = {}
+        self.learned = _load_json(LEARNED_PATH, {})
+        for k in ("call", "goodbye"):
+            self.learned.setdefault(k, {})
+            self.learned.setdefault("candidates", {}).setdefault(k, {})
+        self.recent_misses = []  # [(시각, [후보들])] 호출어가 아니었던 최근 말
+        self.reload()
+
+    def reload(self):
+        try:
+            m = os.path.getmtime(PHRASES_PATH)
+        except OSError:
+            m = None
+        if m == self._mtime:
+            return
+        self._mtime = m
+        self.base = _load_json(PHRASES_PATH, {})
+        if m is not None:
+            log("(문구 불러옴) phrases.json")
+
+    def _list(self, key):
+        return [norm(w) for w in self.base.get(key, []) if norm(w)]
+
+    def reply(self, kind):
+        options = self.base.get(f"{kind}_replies") or (["네, 클로드 열게요."] if kind == "call" else ["네, 수고하셨어요."])
+        return random.choice(options)
+
+    def split_wake_word(self, text: str):
+        """문장이 호출어로 시작하면 (True, 나머지 명령) 반환."""
+        t = text.strip()
+        low = t.lower()
+        for w in sorted(self.base.get("wake_words", ["링"]), key=len, reverse=True):
+            w = w.lower()
+            if w and low.startswith(w):
+                return True, t[len(w):].lstrip(" ,.!?~")
+        return False, ""
+
+    def classify(self, text: str):
+        """('goodbye', '') / ('call', 명령) / (None, '')"""
+        n = norm(text)
+        if not n:
+            return None, ""
+        if any(w in n for w in self._list("goodbye")) or n in self.learned["goodbye"]:
+            return "goodbye", ""
+        if n in self._list("call") or n in self.learned["call"]:
+            return "call", ""  # "링"이 묻혀서 "나와"만 들린 경우 등
+        woke, command = self.split_wake_word(text)
+        if woke:
+            if norm(command) in self._list("call") or norm(command) in self.learned["call"]:
+                command = ""  # "링, 나와" → 그냥 클로드만 열기
+            return "call", command
+        return None, ""
+
+    def classify_alts(self, alts):
+        """인식 후보 중 처음으로 호출/종료로 판단되는 것을 채택."""
+        for a in alts:
+            kind, command = self.classify(a)
+            if kind:
+                if a != alts[0]:
+                    log(f"(후보에서 발견: {kind}) {alts}")
+                return kind, command, a
+        return None, "", alts[0] if alts else ""
+
+    # ---- 학습 ----
+    def _save(self):
+        self.learned["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            tmp = LEARNED_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.learned, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, LEARNED_PATH)
+        except Exception as e:
+            log(f"(배운 문구 저장 실패) {e!r}")
+
+    def remember_miss(self, alts):
+        now = time.time()
+        self.recent_misses = [(t, a) for t, a in self.recent_misses if now - t < CANDIDATE_WINDOW]
+        self.recent_misses.append((now, alts))
+
+    def learn(self, kind, alts, command=""):
+        """호출/종료가 성공했을 때: 이번에 들린 말 + 바로 직전에 못 알아들은 말을 기억."""
+        if command:  # 명령이 붙은 문장은 문구로 배우지 않음
+            self.recent_misses = []
+            return
+        changed = False
+        bucket = self.learned[kind]
+        for a in alts:
+            n = norm(a)
+            if 2 <= len(n) <= MAX_LEARN_LEN:  # "아" 같은 한 글자는 오작동 위험이라 제외
+                if n not in bucket:
+                    log(f"(새 {kind} 문구 기억) {a}")
+                bucket[n] = bucket.get(n, 0) + 1
+                changed = True
+        # 직전에 못 알아들은 말 → 후보. 여러 번 반복되면 정식으로 배움
+        now = time.time()
+        cands = self.learned["candidates"][kind]
+        for t, miss_alts in self.recent_misses:
+            if now - t >= CANDIDATE_WINDOW:
+                continue
+            for a in miss_alts[:1]:
+                n = norm(a)
+                if not 2 <= len(n) <= MAX_LEARN_LEN:
+                    continue
+                cands[n] = cands.get(n, 0) + 1
+                changed = True
+                if cands[n] >= PROMOTE_AT:
+                    other = "goodbye" if kind == "call" else "call"
+                    if n not in self.learned[other]:
+                        bucket[n] = cands.pop(n)
+                        log(f"(반복돼서 {kind} 문구로 배움) {a}")
+        self.recent_misses = []
+        if changed:
+            self._save()
 
 
 # ---------------- Claude 데스크톱 앱 ----------------
@@ -221,12 +352,6 @@ def _bring_to_front(title: str, timeout: float = 8.0) -> bool:
 
 
 SESSION_MARK = "RingClaudeSession"  # 링이 연 창의 셸 명령줄에 들어가는 표식 (닫을 때 찾는 용도)
-GOODBYE_WORDS = ("수고했", "수고하셨", "수고해")
-
-
-def is_goodbye(text: str) -> bool:
-    t = text.replace(" ", "")
-    return any(w in t for w in GOODBYE_WORDS)
 
 
 def open_terminal(command: str = ""):
@@ -349,29 +474,31 @@ def main():
     print("주변 소음 측정 중...")
     mic = open_microphone(recognizer)
 
+    phrases = Phrases()
     speak("링이 준비됐어요. 링이라고 불러주세요.")
     errors = 0
     while True:
         try:
-            heard = listen(recognizer, mic)
+            alts = listen_all(recognizer, mic)
             errors = 0
-            if not heard:
+            if not alts:
                 continue
+            phrases.reload()  # phrases.json을 고쳤으면 바로 반영
+            kind, command, heard = phrases.classify_alts(alts)
             log(f"(들림) {heard}")
-            if args.mode == "terminal" and is_goodbye(heard):  # "수고했어" → 링이 연 클로드 창 닫기
-                beep()
+            if kind == "goodbye":
+                if args.mode != "terminal":
+                    continue
+                beep()  # "수고했어" → 링이 연 클로드 창 닫기
                 if close_terminals():
-                    speak("네, 수고하셨어요.")
+                    speak(phrases.reply("goodbye"))
+                    phrases.learn("goodbye", alts)
                 else:
                     speak("닫을 클로드 창이 없어요.")
                 continue
-            woke, command = split_wake_word(heard)
-            if not woke and heard.replace(" ", "").rstrip(".!?~") in CALL_ONLY:
-                woke, command = True, ""  # "링"이 묻혀서 "나와"만 들린 경우
-            if command.replace(" ", "").rstrip(".!?~") in CALL_ONLY:
-                command = ""  # "링, 나와" → 그냥 클로드만 열기 (프롬프트로 넘기지 않음)
-            if not woke:
+            if kind != "call":
                 log("(호출어 아님) 무시")
+                phrases.remember_miss(alts)
                 continue
             log(f"(호출됨) 명령={command!r}")
 
@@ -380,8 +507,9 @@ def main():
                 if command.replace(" ", "") in ("종료", "그만", "꺼져", "끝"):
                     speak("링을 종료할게요.")
                     break
-                speak("네, 클로드 열게요.")
+                speak(phrases.reply("call"))
                 open_terminal(command)
+                phrases.learn("call", alts, command)
                 continue
 
             if not command:  # "링"만 부른 경우 → 명령을 이어서 받음

@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 .env
 ring.log
+learned_phrases.json
+learned_phrases.json.tmp
