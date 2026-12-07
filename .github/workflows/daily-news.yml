@@ -2,12 +2,12 @@ name: 매일 보안 뉴스 텔레그램 전송
 
 # 운영 기간: 2026-12-08 ~ 2026-12-14 (KST), 7일간만 전송한다.
 # 마지막 날 전송 후 이 워크플로를 스스로 비활성화한다.
-# 다시 쓰려면 아래 START_DATE/END_DATE를 바꾸고 Actions 탭에서 워크플로를 Enable 하면 된다.
+# 다시 쓰려면 아래 cron 날짜와 START_DATE/END_DATE를 바꾸고 Actions 탭에서 워크플로를 Enable 하면 된다.
 
 on:
   schedule:
-    # 매일 09:00 UTC = 18:00 KST
-    - cron: "0 9 * * *"
+    # 12월 8일~14일에만 09:00 UTC = 18:00 KST (기간 밖에는 실행 자체를 하지 않음)
+    - cron: "0 9 8-14 12 *"
   workflow_dispatch: # Actions 탭에서 수동 실행
 
 permissions:
