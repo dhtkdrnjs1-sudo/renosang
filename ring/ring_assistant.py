@@ -19,7 +19,7 @@ import time
 
 import speech_recognition as sr
 
-WAKE_WORDS = ["링", "ring", "링아", "링야", "링링", "린", "링크"]
+WAKE_WORDS = ["링", "ring", "링아", "링야", "링링", "린", "링크", "닝", "잉아", "리잉", "rin", "linq", "link"]
 LANG = "ko-KR"
 SYSTEM = platform.system()  # "Windows", "Darwin"(macOS), "Linux"
 
@@ -75,9 +75,23 @@ def listen(recognizer, mic, timeout=None, phrase_limit=8):
         except sr.WaitTimeoutError:
             return ""
     try:
-        return recognizer.recognize_google(audio, language=LANG).strip()
+        # 후보 여러 개를 받아서, 그중 호출어로 시작하는 게 있으면 그걸 채택
+        # ("링"처럼 짧은 말은 1순위가 엉뚱하게 나오는 경우가 많음)
+        result = recognizer.recognize_google(audio, language=LANG, show_all=True)
+        alts = [a.get("transcript", "").strip() for a in (result or {}).get("alternative", []) if isinstance(result, dict)]
+        alts = [a for a in alts if a]
+        if not alts:
+            log("(못 알아들음)")
+            return ""
+        for a in alts:
+            if split_wake_word(a)[0]:
+                if a != alts[0]:
+                    log(f"(후보에서 호출어 발견) {alts}")
+                return a
+        return alts[0]
     except sr.UnknownValueError:
-        return ""  # 말소리가 아니었거나 알아듣지 못함 (흔하므로 기록하지 않음)
+        log("(못 알아들음)")
+        return ""
     except sr.RequestError as e:
         log(f"(음성 인식 서버 오류) {e!r}")  # 인터넷 끊김 등 → 링이 아예 못 듣는 원인
         return ""
