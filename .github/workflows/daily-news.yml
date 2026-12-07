@@ -1,0 +1,27 @@
+name: 매일 보안 뉴스 텔레그램 전송
+
+on:
+  schedule:
+    # 매일 09:00 UTC = 18:00 KST
+    - cron: "0 9 * * *"
+  workflow_dispatch: # Actions 탭에서 수동 실행
+
+jobs:
+  send-news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 뉴스 수집 후 텔레그램 전송
+        working-directory: "뉴스 크롤링"
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 담당자 이름: Settings → Secrets and variables → Actions → Variables에 REPORTER_NAME 등록 (없으면 ㅇㅇㅇ)
+          REPORTER_NAME: ${{ vars.REPORTER_NAME }}
+        run: python news_bot.py
