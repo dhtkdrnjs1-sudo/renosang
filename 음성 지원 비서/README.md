@@ -1,16 +1,15 @@
 # 음성 지원 비서 "링" — 정리
 
 "링"이라고 부르면 새 터미널 창에 Claude Code가 열리는 Windows용 음성 비서입니다.
-실행 코드는 [`ring/`](../ring) 폴더에 있습니다. 이 폴더는 지금까지의 설정·변경 내용을 정리한 문서입니다.
-(코드를 이 폴더로 옮기지 않은 이유: 자동 실행 바로가기와 `ring_hidden.vbs`가 `ring/` 경로를 가리키고 있어서 옮기면 자동 실행이 깨짐)
+실행 코드와 문서가 모두 이 폴더에 있습니다 (예전 `ring/` 폴더에서 옮김). 설치 방법은 [설치_및_사용법.md](설치_및_사용법.md) 참고.
 
 ## 구성
 | 항목 | 내용 |
 |---|---|
-| 본체 | `ring/ring_assistant.py` (Python 3.12, `pythonw`로 창 없이 실행) |
-| 자동 실행 | `시작프로그램\Ring.lnk` → `ring/ring_hidden.vbs` → `ring_assistant.py` |
-| 자동 실행 해제 | `ring/remove_autostart.bat` |
-| 동작 기록 | `ring/ring.log` (들린 말, 호출 여부, 못 알아들음, 창 열기/닫기 결과) |
+| 본체 | `ring_assistant.py` (Python 3.12, `pythonw`로 창 없이 실행) |
+| 자동 실행 | `시작프로그램\Ring.lnk` → `ring_hidden.vbs` → `ring_assistant.py` |
+| 자동 실행 해제 | `remove_autostart.bat` |
+| 동작 기록 | `ring.log` (들린 말, 호출 여부, 못 알아들음, 창 열기/닫기 결과) |
 | 기본 모드 | `--mode terminal` (Windows Terminal + pwsh에서 `claude` 실행) |
 | 작업 폴더 | `C:\Program Files\PowerShell\7` (이미 신뢰된 폴더 → 신뢰 확인 창 없음) |
 
@@ -42,11 +41,13 @@
 | #2 | 상시 대기 감시 작업 제거, "수고했어"로 Claude 창 닫기 |
 | #3 | 호출어 인식 개선 (후보 전체 확인, 변형 추가, 못 알아들음 기록) |
 | #4 | "링, 나와" 호출, 신뢰된 폴더에서 열어 확인 창 생략 |
+| #5 | 이 폴더에 정리 문서와 1일차 기록 추가 |
+| #6 | 코드를 `ring/`에서 이 폴더로 이동, 자동 실행 바로가기 경로 변경 |
 
 ## 문제 해결
-1. 반응이 없으면 `ring/ring.log` 확인
+1. 반응이 없으면 `ring.log` 확인
    - `(들림)` 기록이 없음 → 마이크/소리 문제
    - `(못 알아들음)`만 있음 → "링아" 또는 "링, 클로드 열어"처럼 길게 말하기
    - `(음성 인식 서버 오류)` → 인터넷 연결 확인
 2. 링이 실행 중인지 확인: 작업 관리자에서 `pythonw.exe` 확인
-3. 다시 켜기: `ring/ring_hidden.vbs` 더블클릭
+3. 다시 켜기: `ring_hidden.vbs` 더블클릭
