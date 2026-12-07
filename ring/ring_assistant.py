@@ -204,14 +204,25 @@ def _bring_to_front(title: str, timeout: float = 8.0) -> bool:
     return False
 
 
+SESSION_MARK = "RingClaudeSession"  # 링이 연 창의 셸 명령줄에 들어가는 표식 (닫을 때 찾는 용도)
+GOODBYE_WORDS = ("수고했", "수고하셨", "수고해")
+
+
+def is_goodbye(text: str) -> bool:
+    t = text.replace(" ", "")
+    return any(w in t for w in GOODBYE_WORDS)
+
+
 def open_terminal(command: str = ""):
     """항상 '새 창'으로 Windows Terminal(없으면 콘솔)을 열어 claude 실행하고 맨 앞으로 가져옴.
-    명령이 있으면 첫 프롬프트로 전달."""
+    명령이 있으면 첫 프롬프트로 전달. claude가 끝나면 창도 같이 닫힘."""
     exe = shutil.which("claude") or os.path.expanduser(r"~\.local\bin\claude.exe")
     shell = shutil.which("pwsh") or "powershell"
     claude_cmd = f"& '{exe}'"
     if command:
         claude_cmd += " '" + command.replace("'", "''") + "'"
+    # 표식 변수 + claude 종료 후 exit 0 → 터미널 창이 정상 종료로 닫힘
+    claude_cmd = f"${SESSION_MARK}=1; {claude_cmd}; exit 0"
     home = os.path.expanduser("~")
     wt = shutil.which("wt")
     _unlock_foreground()
@@ -220,9 +231,9 @@ def open_terminal(command: str = ""):
         # --title + --suppressApplicationTitle: 창 제목을 고정해서 찾아 앞으로 가져올 수 있게 함
         subprocess.Popen([wt, "-w", "new", "new-tab", "-d", home,
                           "--title", TERMINAL_TITLE, "--suppressApplicationTitle",
-                          shell, "-NoExit", "-Command", claude_cmd])
+                          shell, "-Command", claude_cmd.replace(";", "\\;")])  # wt는 ;를 명령 구분자로 씀
     else:
-        subprocess.Popen([shell, "-NoExit", "-Command",
+        subprocess.Popen([shell, "-Command",
                           f"$Host.UI.RawUI.WindowTitle='{TERMINAL_TITLE}'; {claude_cmd}"],
                          cwd=home, creationflags=subprocess.CREATE_NEW_CONSOLE)
     log(f"(터미널 실행) {claude_cmd}")
@@ -230,6 +241,28 @@ def open_terminal(command: str = ""):
         log("(창 표시) 새 창을 맨 앞으로 가져왔어요")
     else:
         log("(창 표시 실패) 새 창을 찾지 못했어요")
+
+
+def close_terminals() -> int:
+    """링이 연 창의 claude를 종료 → 셸이 exit 0으로 끝나며 창도 닫힘. 닫은 개수 반환."""
+    mark = "Ring' + 'ClaudeSession"  # 이 조회 명령 자체가 표식에 걸리지 않게 쪼개서 씀
+    ps = (
+        f"$m = '*' + '{mark}' + '*'; $n = 0; "
+        "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(pwsh|powershell)\\.exe$' "
+        "-and $_.ProcessId -ne $PID -and $_.CommandLine -like $m } | ForEach-Object { "
+        "Get-CimInstance Win32_Process -Filter \"ParentProcessId=$($_.ProcessId)\" | "
+        "ForEach-Object { taskkill /PID $_.ProcessId /T /F | Out-Null; $n++ } }; $n"
+    )
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=30,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        n = int((out.stdout or "0").strip().splitlines()[-1] or 0)
+    except Exception as e:
+        log(f"(창 닫기 실패) {e!r}")
+        return 0
+    log(f"(창 닫기) 클로드 {n}개 종료")
+    return n
 
 
 # ---------------- Claude Code CLI ----------------
@@ -307,6 +340,13 @@ def main():
             if not heard:
                 continue
             log(f"(들림) {heard}")
+            if args.mode == "terminal" and is_goodbye(heard):  # "수고했어" → 링이 연 클로드 창 닫기
+                beep()
+                if close_terminals():
+                    speak("네, 수고하셨어요.")
+                else:
+                    speak("닫을 클로드 창이 없어요.")
+                continue
             woke, command = split_wake_word(heard)
             if not woke:
                 log("(호출어 아님) 무시")
