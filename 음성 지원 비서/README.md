@@ -51,3 +51,7 @@
    - `(음성 인식 서버 오류)` → 인터넷 연결 확인
 2. 링이 실행 중인지 확인: 작업 관리자에서 `pythonw.exe` 확인
 3. 다시 켜기: `ring_hidden.vbs` 더블클릭
+
+## 호출/종료 문구 기억 (phrases.json)
+- `phrases.json`: 링을 부르는 말(`wake_words`, `call`)과 끝내는 말(`goodbye`), 대답(`call_replies`, `goodbye_replies`). 링 실행 중에 고쳐도 바로 반영됩니다.
+- `learned_phrases.json` (자동 생성, git 제외): 호출/종료가 성공할 때 들린 말을 기억하고, 그 직전에 못 알아들은 말이 2번 반복되면 그 말도 호출/종료 문구로 배웁니다.
