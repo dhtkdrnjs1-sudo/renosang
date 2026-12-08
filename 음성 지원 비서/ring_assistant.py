@@ -119,7 +119,7 @@ def listen(recognizer, mic, timeout=None, phrase_limit=8):
 # 그럴 때만 컴퓨터 안의 한국어 모델로 다시 들어보고, "링"과 비슷한 소리면 호출로 인정.
 VOSK_DIR = os.path.join(HERE, "models")
 VOSK_MODEL = "vosk-model-small-ko-0.22"
-VOSK_MAX_SEC = 4.0   # 이보다 긴 소리는 "링" 한마디가 아니라고 봄 (앞뒤 무음 포함)
+VOSK_MAX_SEC = 9.0   # 녹음 한 덩어리 최대 길이(8초)까지 전부 검사 — "링 링 링"이 한 덩어리로 묶이기도 함
 VOSK_MAX_SYLL = 3    # "링" / "링아" / "링 나와" 정도까지만
 VOSK_TOP = 3         # 상위 몇 개 후보까지 볼지
 CLIPS_DIR = os.path.join(HERE, "models", "clips")  # 짧은 소리 녹음 (기준 조정용, git 제외)
@@ -139,9 +139,12 @@ def is_ring_syllable(ch: str) -> bool:
 
 
 def looks_like_ring(alternatives) -> bool:
-    """상위 후보 중 하나라도 짧고(3글자 이하) '링'처럼 시작하면 True."""
+    """상위 후보 중 하나라도 '링'처럼 들리면 True.
+    - 짧고(3글자 이하) '링'처럼 시작 ("링", "링아", "링 나와")
+    - 또는 모든 글자가 '링'처럼 들림 ("링 링 링" 연달아 부른 경우)"""
     texts = ["".join(a.split()) for a in alternatives if a.strip()][:VOSK_TOP]
-    return any(len(t) <= VOSK_MAX_SYLL and is_ring_syllable(t[0]) for t in texts)
+    return any((len(t) <= VOSK_MAX_SYLL and is_ring_syllable(t[0]))
+               or (len(t) <= 6 and all(is_ring_syllable(c) for c in t)) for t in texts)
 
 
 def save_clip(raw: bytes, label: str):
