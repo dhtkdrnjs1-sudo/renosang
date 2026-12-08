@@ -393,21 +393,73 @@ def open_terminal(command: str = ""):
         log("(창 표시 실패) 새 창을 찾지 못했어요")
 
 
+def _process_table() -> dict:
+    """{pid: (부모 pid, 이름, 명령줄)} — Windows 전체 프로세스 목록."""
+    ps = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+          "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine "
+          "| ConvertTo-Json -Compress")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                         capture_output=True, text=True, encoding="utf-8", timeout=30,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    rows = json.loads(out.stdout or "[]")
+    if isinstance(rows, dict):
+        rows = [rows]
+    return {r["ProcessId"]: (r["ParentProcessId"], r["Name"] or "", r["CommandLine"] or "")
+            for r in rows}
+
+
+def _ring_lineage(table: dict) -> set:
+    """링 자신과 링을 지키는 실행기(wscript) — 절대 죽이면 안 되는 목록.
+
+    그 위 조상(claude 등)은 죽여도 된다: Windows는 부모가 죽어도 자식이 같이 죽지 않고,
+    여기서는 /T(트리 종료)를 쓰지 않으므로 링은 살아남는다.
+    """
+    keep, pid = set(), os.getpid()
+    while pid in table and pid not in keep:
+        keep.add(pid)
+        pid = table[pid][0]
+        if pid not in table or not table[pid][1].lower().startswith(("python", "wscript", "cscript")):
+            break
+    return keep
+
+
+def plan_close(table: dict, keep: set, mark: str = "RingClaudeSession") -> list:
+    """링이 연 셸마다 그 claude와 자손 pid 목록(자손 먼저)을 돌려줌. keep 은 절대 포함 안 함."""
+    children = {}
+    for pid, (ppid, _, _) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    groups = []
+    for shell, (_, name, cmd) in table.items():
+        if shell in keep or name.lower() not in ("pwsh.exe", "powershell.exe") or mark not in cmd:
+            continue
+        for top in children.get(shell, []):  # 셸의 직계 자식 = claude
+            stack, doomed = [top], []
+            while stack:
+                p = stack.pop()
+                if p in keep or p in doomed:
+                    continue
+                doomed.append(p)
+                stack.extend(children.get(p, []))
+            if doomed:
+                groups.append(list(reversed(doomed)))
+    return groups
+
+
 def close_terminals() -> int:
-    """링이 연 창의 claude를 종료 → 셸이 exit 0으로 끝나며 창도 닫힘. 닫은 개수 반환."""
-    mark = "Ring' + 'ClaudeSession"  # 이 조회 명령 자체가 표식에 걸리지 않게 쪼개서 씀
-    ps = (
-        f"$m = '*' + '{mark}' + '*'; $n = 0; "
-        "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(pwsh|powershell)\\.exe$' "
-        "-and $_.ProcessId -ne $PID -and $_.CommandLine -like $m } | ForEach-Object { "
-        "Get-CimInstance Win32_Process -Filter \"ParentProcessId=$($_.ProcessId)\" | "
-        "ForEach-Object { taskkill /PID $_.ProcessId /T /F | Out-Null; $n++ } }; $n"
-    )
+    """링이 연 창의 claude를 종료 → 셸이 exit 0으로 끝나며 창도 닫힘. 닫은 개수 반환.
+
+    링이 그 클로드 창 안에서 (재)실행된 경우 링도 claude의 자손이 되므로,
+    taskkill /T 로 트리째 죽이면 링까지 죽는다. 그래서 자손을 직접 모아
+    링 자신과 그 조상은 빼고 하나씩 종료한다.
+    """
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                             capture_output=True, text=True, timeout=30,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        n = int((out.stdout or "0").strip().splitlines()[-1] or 0)
+        table = _process_table()
+        groups = plan_close(table, _ring_lineage(table))
+        for doomed in groups:
+            for p in doomed:
+                subprocess.run(["taskkill", "/PID", str(p), "/F"], capture_output=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        n = len(groups)
     except Exception as e:
         log(f"(창 닫기 실패) {e!r}")
         return 0
