@@ -105,10 +105,29 @@ python economy_brief.py                    # 바로 전송 (환경변수 필요)
 python economy_brief.py --send-at 09:00    # 뉴스를 모은 뒤 9시(KST)까지 기다렸다가 시세를 받아 전송
 ```
 
-## 자동 실행 (GitHub Actions)
-- 설정 파일: 저장소 루트의 `.github/workflows/economy-brief.yml`
-- 운영 기간: **2026-12-09 ~ 2026-12-14**, 마지막 날 전송 후 스스로 꺼집니다.
-- GitHub 예약 실행은 늦게 시작되는 경우가 많아서, **8시 10분에 미리 시작해 9시 정각에 전송**합니다.
-  9시 이후에 시작되면 모으는 대로 바로 보냅니다.
+## 매일 자동 실행 – PC에서 Claude Code가 작성 (`ring_briefing.py`)
+매일 아침 브리핑은 **사용자 PC에서** 실행됩니다. 위 자료에 더해 Claude Code(사용자의 Claude 구독)가
+**오늘의 흐름 정리**와 **링의 자산 증식 제안**(관심 종목·ETF, 재테크 팁)을 써서 보냅니다.
+
+1. 08:30 작업 스케줄러가 `ring_briefing.py brief --send-at 09:00` 실행 (절전 중이면 깨움, 꺼져 있었으면 켜지자마자)
+2. 텔레그램 답장(피드백)을 모으고, `economy_brief.py`로 시세·CNN·국내 경제 뉴스 수집
+3. `claude -p`에 자료 + 투자 프로필 + 지금까지의 피드백 + 최근 7일 브리핑을 주고 브리핑 작성
+   (웹 검색만 허용, 파일 수정·명령 실행은 막음). 실패하면 기본 브리핑을 대신 보냄
+4. 09:00 정각 텔레그램 전송
+5. **피드백**: 브리핑에 텔레그램으로 답장하면 2시간마다 모아서("링 브리핑 피드백 수집") 다음 날 브리핑에 반영
+
+개인 자료는 `뉴스 크롤링/개인/` 폴더에만 저장되고 저장소에는 올라가지 않습니다 (`.gitignore`).
+- `개인/profile.md` 투자 프로필 · `개인/feedback.jsonl` 피드백 · `개인/history/` 보낸 브리핑 · `개인/briefing.log` 실행 기록
+
+```powershell
+pwsh -File setup_briefing.ps1     # 작업 스케줄러 등록 (매일 08:30, 피드백 2시간마다)
+pwsh -File remove_briefing.ps1    # 등록 해제
+python ring_briefing.py brief --dry-run   # 전송 없이 오늘 브리핑 미리 보기
+```
+- 절전 상태에서 깨우려면 전원 옵션의 "절전 모드 해제 타이머 허용"이 켜져 있어야 합니다 (전원 연결 시).
+- PC가 완전히 꺼져 있으면 켜지는 즉시 보냅니다.
+
+## GitHub Actions (수동 예비용)
+- `.github/workflows/economy-brief.yml`: 예약 실행은 꺼져 있고, PC가 꺼져 있던 날 등에 Actions 탭 "Run workflow"로
+  수동 실행하면 링의 제안 없이 기본 브리핑(시세·뉴스)만 보냅니다.
 - 텔레그램 Secrets는 저녁 봇과 같은 것을 씁니다 (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`).
-- Actions 탭의 "Run workflow"로 수동 실행하면 기다리지 않고 바로 보냅니다.
