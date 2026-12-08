@@ -1,11 +1,11 @@
-name: 매일 아침 보안 뉴스 종합 텔레그램 전송
+name: 링의 아침 경제 브리핑 텔레그램 전송
 
-# 운영 기간: 2026-12-09 ~ 2026-12-14 (KST), 매일 아침 9시에 전날 뉴스 종합 분석을 보낸다.
+# 운영 기간: 2026-12-09 ~ 2026-12-14 (KST), 매일 아침 9시에 경제 브리핑(시세, CNN, 국내 경제지)을 보낸다.
 # 마지막 날 전송 후 이 워크플로를 스스로 비활성화한다.
 # 다시 쓰려면 아래 cron 날짜와 START_DATE/END_DATE를 바꾸고 Actions 탭에서 워크플로를 Enable 하면 된다.
 #
 # GitHub의 예약 실행은 몇 분~1시간 늦게 시작될 수 있다(12/8 저녁 봇은 약 1시간 늦음).
-# 그래서 8시 10분(KST)에 미리 시작해 뉴스를 모아 두고, 9시까지 기다렸다가 보낸다.
+# 그래서 8시 10분(KST)에 미리 시작해 뉴스를 모아 두고, 9시까지 기다렸다가 시세를 받아 보낸다.
 # 9시가 지나서 시작했으면 모으는 대로 바로 보낸다.
 
 on:
@@ -23,7 +23,7 @@ env:
   END_DATE: "2026-12-14"
 
 jobs:
-  send-brief:
+  send-economy-brief:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -51,18 +51,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 전날 뉴스 종합 후 텔레그램 전송
+      - name: 경제 브리핑 만들어 텔레그램 전송
         if: steps.period.outputs.run == 'true'
         working-directory: "뉴스 크롤링"
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          REPORTER_NAME: ${{ vars.REPORTER_NAME }}
         run: |
           if [[ "${{ github.event_name }}" == "schedule" ]]; then
-            python morning_brief.py --send-at 09:00
+            python economy_brief.py --send-at 09:00
           else
-            python morning_brief.py
+            python economy_brief.py
           fi
 
       - name: 기간 종료 시 워크플로 비활성화
@@ -71,4 +70,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "운영 기간이 끝나 워크플로를 비활성화합니다."
-          gh workflow disable morning-brief.yml -R "$GITHUB_REPOSITORY"
+          gh workflow disable economy-brief.yml -R "$GITHUB_REPOSITORY"
