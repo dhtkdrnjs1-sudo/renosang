@@ -85,9 +85,39 @@ def listen_audio(recognizer, mic, timeout=None, phrase_limit=8):
             return None
 
 
+BOOST_PEAK = 12000   # 작게 들린 목소리를 이 정도 크기까지 키움
+BOOST_MAX = 8.0      # 최대 몇 배까지 키울지 (잡음까지 너무 커지지 않게)
+BOOST_MIN_FRAME = 200  # 20ms 구간 하나라도 이보다 크면 '말소리 있음'으로 보고 키움 (조용한 방 잡음은 30 안팎)
+
+
+def boost(audio):
+    """마이크 소리가 작아(멀리서 부름 등) 인식이 안 되는 경우를 위해 음량을 키움.
+    2026-12-08 기록: 실제로 부른 "링"이 최대 2000 정도로 작게 녹음돼 구글이 못 알아들었음."""
+    if audio is None:
+        return None
+    try:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            import audioop
+        raw, w = audio.get_raw_data(), audio.sample_width
+        n = max(w, int(audio.sample_rate * 0.02) * w)
+        loudest = max((audioop.rms(raw[i:i + n], w) for i in range(0, len(raw) - n + 1, n)), default=0)
+        peak = audioop.max(raw, w)
+        if loudest < BOOST_MIN_FRAME or peak == 0:
+            return audio
+        gain = min(BOOST_MAX, BOOST_PEAK / peak)
+        if gain <= 1.2:
+            return audio
+        return sr.AudioData(audioop.mul(raw, w, gain), audio.sample_rate, w)
+    except Exception as e:
+        log(f"(음량 키우기 실패) {e!r}")
+        return audio
+
+
 def listen_all(recognizer, mic, timeout=None, phrase_limit=8):
     """들은 말의 인식 후보 목록을 반환 (못 알아들으면 빈 목록)."""
-    audio = listen_audio(recognizer, mic, timeout, phrase_limit)
+    audio = boost(listen_audio(recognizer, mic, timeout, phrase_limit))
     return recognize(recognizer, audio) if audio else []
 
 
@@ -502,6 +532,95 @@ def open_terminal(command: str = ""):
         log("(창 표시 실패) 새 창을 찾지 못했어요")
 
 
+def interactive_claude_pids(table: dict) -> list:
+    """대화형으로 떠 있는 claude 프로세스 (카톡 연결용 `claude -p` 같은 1회성 실행은 제외)."""
+    out = []
+    for pid, (_, name, cmd) in table.items():
+        if name.lower() != "claude.exe":
+            continue
+        args = cmd.split()
+        if "-p" in args or "--print" in args:
+            continue
+        out.append(pid)
+    return out
+
+
+def _find_claude_window(table: dict, claude_pids: list):
+    """이미 열린 클로드 창 찾기: 링이 연 창 제목 → claude 조상 프로세스의 창 → 제목에 claude."""
+    import ctypes
+    import pygetwindow as gw
+    user32 = ctypes.windll.user32
+    wins = [w for w in gw.getAllWindows() if w.title.strip() and user32.IsWindowVisible(w._hWnd)]
+    for w in wins:
+        if w.title.strip() == TERMINAL_TITLE:
+            return w
+    ancestors = set()
+    for pid in claude_pids:
+        p = pid
+        while p in table and p not in ancestors:
+            ancestors.add(p)
+            p = table[p][0]
+    for w in wins:
+        owner = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(w._hWnd, ctypes.byref(owner))
+        if owner.value in ancestors and table.get(owner.value, (0, ""))[1].lower() != "explorer.exe":
+            return w
+    for w in wins:
+        t = w.title.lower()
+        if "claude" in t and "edge" not in t and "chrome" not in t:
+            return w
+    return None
+
+
+def _type_into_foreground(hwnd, text: str) -> bool:
+    """창이 정말 맨 앞일 때만 명령을 붙여넣고 엔터 (엉뚱한 창에 입력하지 않게)."""
+    import ctypes
+    if ctypes.windll.user32.GetForegroundWindow() != hwnd:
+        return False
+    import pyautogui
+    import pyperclip
+    old = pyperclip.paste()
+    pyperclip.copy(text)
+    time.sleep(0.2)
+    pyautogui.hotkey("ctrl", "v")
+    time.sleep(0.3)
+    pyautogui.press("enter")
+    time.sleep(0.3)
+    pyperclip.copy(old)
+    return True
+
+
+def focus_existing_claude(command: str = "") -> bool:
+    """클로드(Claude Code)가 이미 떠 있으면 새 창 대신 그 창을 맨 앞으로. 성공하면 True."""
+    try:
+        table = _process_table()
+        pids = interactive_claude_pids(table)
+        if not pids:
+            return False
+        w = _find_claude_window(table, pids)
+        if w is None:
+            log(f"(기존 창 못 찾음) claude {len(pids)}개 실행 중 → 새 창으로 열기")
+            return False
+        import ctypes
+        user32 = ctypes.windll.user32
+        if w.isMinimized:
+            w.restore()
+        _unlock_foreground()
+        user32.ShowWindow(w._hWnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(w._hWnd)
+        time.sleep(0.3)
+        log(f"(기존 창 사용) {w.title!r} 을 맨 앞으로 가져왔어요")
+        if command:
+            if _type_into_foreground(w._hWnd, command):
+                log(f"(기존 창에 입력) {command}")
+            else:
+                log("(기존 창 입력 실패) 창이 맨 앞으로 오지 않아 명령은 입력 안 함")
+        return True
+    except Exception as e:
+        log(f"(기존 창 확인 실패) {e!r}")
+        return False
+
+
 def _process_table() -> dict:
     """{pid: (부모 pid, 이름, 명령줄)} — Windows 전체 프로세스 목록."""
     ps = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
@@ -648,7 +767,7 @@ def main():
     errors = 0
     while True:
         try:
-            audio = listen_audio(recognizer, mic)
+            audio = boost(listen_audio(recognizer, mic))
             errors = 0
             if audio is None:
                 continue
@@ -682,8 +801,13 @@ def main():
                 if command.replace(" ", "") in ("종료", "그만", "꺼져", "끝"):
                     speak("링을 종료할게요.")
                     break
+                new_window = any(w in command.replace(" ", "") for w in ("새창", "새로열어", "하나더"))
+                if not new_window and focus_existing_claude(command):  # 이미 열려 있으면 그 창으로
+                    speak("네, 여기 있어요.")
+                    phrases.learn("call", alts, command)
+                    continue
                 speak(phrases.reply("call"))
-                open_terminal(command)
+                open_terminal("" if new_window else command)
                 phrases.learn("call", alts, command)
                 continue
 
