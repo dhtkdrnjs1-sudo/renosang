@@ -177,6 +177,13 @@ class Phrases:
             if norm(command) in self._list("call") or norm(command) in self.learned["call"]:
                 command = ""  # "링, 나와" → 그냥 클로드만 열기
             return "call", command
+        # "롤링 나와"처럼 호출어 앞에 잡음이 붙은 경우: 호출어 뒤가 호출 문구면 호출로 인정
+        calls = set(self._list("call")) | set(self.learned["call"])
+        for w in self.base.get("wake_words", ["링"]):
+            w = norm(w)
+            i = n.find(w) if w else -1
+            if i > 0 and n[i + len(w):] in calls:
+                return "call", ""
         return None, ""
 
     def classify_alts(self, alts):
