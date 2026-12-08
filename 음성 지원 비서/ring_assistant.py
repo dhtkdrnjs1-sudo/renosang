@@ -119,25 +119,50 @@ def listen(recognizer, mic, timeout=None, phrase_limit=8):
 # 그럴 때만 컴퓨터 안의 한국어 모델로 다시 들어보고, "링"과 비슷한 소리면 호출로 인정.
 VOSK_DIR = os.path.join(HERE, "models")
 VOSK_MODEL = "vosk-model-small-ko-0.22"
-VOSK_MAX_SEC = 2.5   # 이보다 긴 소리는 "링" 한마디가 아니라고 봄
+VOSK_MAX_SEC = 9.0   # 녹음 한 덩어리 최대 길이(8초)까지 전부 검사 — "링 링 링"이 한 덩어리로 묶이기도 함
 VOSK_MAX_SYLL = 3    # "링" / "링아" / "링 나와" 정도까지만
+VOSK_TOP = 3         # 상위 몇 개 후보까지 볼지
+CLIPS_DIR = os.path.join(HERE, "models", "clips")  # 짧은 소리 녹음 (기준 조정용, git 제외)
+CLIPS_KEEP = 200
 
 
 def is_ring_syllable(ch: str) -> bool:
-    """초성 ㄹ/ㄴ + 중성 ㅣ (링·린·림·님·니 …). 모델이 "링"의 받침을 자주 다르게 들어서 받침은 안 봄."""
+    """'링'처럼 들린 글자인지.
+    - 초성 ㄹ (릉·룀·링 …): 한국어는 ㄹ로 시작하는 말이 드물어서 좋은 단서 → 모음 상관없음
+    - 초성 ㄴ/ㅇ + 모음 ㅣ·ㅢ·ㅚ·ㅟ·ㅡ (님·늰·뇟·읟·읫·읨 …)
+    실제 목소리로 부른 "링"이 Vosk에서 읟/읫/뇟/늰/읨/룀 처럼 나와서 정한 기준 (2026-12-08)."""
     code = ord(ch) - 0xAC00
     if not 0 <= code < 11172:
         return False
-    return code // 588 in (2, 5) and (code % 588) // 28 == 20
+    initial, vowel = code // 588, (code % 588) // 28
+    return initial == 5 or (initial in (2, 11) and vowel in (11, 16, 18, 19, 20))
 
 
 def looks_like_ring(alternatives) -> bool:
-    """후보들 중 1순위가 '링'처럼 시작하고, 후보 절반 이상이 그러면 True."""
-    texts = ["".join(a.split()) for a in alternatives if a.strip()]
-    if not texts or len(texts[0]) > VOSK_MAX_SYLL:
-        return False
-    ok = [t for t in texts if is_ring_syllable(t[0])]
-    return is_ring_syllable(texts[0][0]) and len(ok) * 2 >= len(texts)
+    """상위 후보 중 하나라도 '링'처럼 들리면 True.
+    - 짧고(3글자 이하) '링'처럼 시작 ("링", "링아", "링 나와")
+    - 또는 모든 글자가 '링'처럼 들림 ("링 링 링" 연달아 부른 경우)"""
+    texts = ["".join(a.split()) for a in alternatives if a.strip()][:VOSK_TOP]
+    return any((len(t) <= VOSK_MAX_SYLL and is_ring_syllable(t[0]))
+               or (len(t) <= 6 and all(is_ring_syllable(c) for c in t)) for t in texts)
+
+
+def save_clip(raw: bytes, label: str):
+    """짧은 소리를 wav로 저장 (오래된 것부터 지움)."""
+    try:
+        import wave
+        os.makedirs(CLIPS_DIR, exist_ok=True)
+        name = time.strftime("%Y%m%d-%H%M%S") + f"_{label}.wav"
+        with wave.open(os.path.join(CLIPS_DIR, name), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(raw)
+        files = sorted(os.listdir(CLIPS_DIR))
+        for f in files[:-CLIPS_KEEP]:
+            os.remove(os.path.join(CLIPS_DIR, f))
+    except Exception as e:
+        log(f"(녹음 저장 실패) {e!r}")
 
 
 class RingSpotter:
@@ -171,14 +196,17 @@ class RingSpotter:
             return False
         try:
             raw = audio.get_raw_data(convert_rate=16000, convert_width=2)
-            if len(raw) / 32000 > VOSK_MAX_SEC:
+            sec = len(raw) / 32000
+            if sec > VOSK_MAX_SEC:
+                log(f"(링 전용 인식기) {sec:.1f}초 → 길어서 건너뜀")
                 return False
             self.rec.Reset()
             self.rec.AcceptWaveform(raw)
             res = json.loads(self.rec.FinalResult())
             alts = [a.get("text", "") for a in res.get("alternatives", [])]
             hit = looks_like_ring(alts)
-            log(f"(링 전용 인식기) {alts[:3]} → {'호출' if hit else '아님'}")
+            log(f"(링 전용 인식기) {sec:.1f}초 {alts[:VOSK_TOP]} → {'호출' if hit else '아님'}")
+            save_clip(raw, "hit" if hit else "miss")
             return hit
         except Exception as e:
             log(f"(링 전용 인식기 오류) {e!r}")
