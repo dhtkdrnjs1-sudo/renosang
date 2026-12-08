@@ -85,6 +85,10 @@ def listen_audio(recognizer, mic, timeout=None, phrase_limit=8):
             return None
 
 
+UNCLEAR_MAX_SEC = 3.5     # 이보다 짧은 못 알아들은 소리는 묻힌 "링"일 수 있음
+UNCLEAR_WINDOW_SEC = 12   # 그 뒤 이 시간 안에 지시가 오면 호출로 봄
+FOLLOW_UP_SEC = 8       # "링"만 부른 뒤 이어지는 말을 기다리는 시간
+DICTATE_IDLE_SEC = 600  # 받아쓰기 중 이 시간 동안 말이 없으면 자동으로 받아쓰기 끝
 BOOST_PEAK = 12000   # 작게 들린 목소리를 이 정도 크기까지 키움
 BOOST_MAX = 8.0      # 최대 몇 배까지 키울지 (잡음까지 너무 커지지 않게)
 BOOST_MIN_FRAME = 200  # 20ms 구간 하나라도 이보다 크면 '말소리 있음'으로 보고 키움 (조용한 방 잡음은 30 안팎)
@@ -102,11 +106,18 @@ def boost(audio):
             import audioop
         raw, w = audio.get_raw_data(), audio.sample_width
         n = max(w, int(audio.sample_rate * 0.02) * w)
-        loudest = max((audioop.rms(raw[i:i + n], w) for i in range(0, len(raw) - n + 1, n)), default=0)
+        frames = sorted(audioop.rms(raw[i:i + n], w) for i in range(0, len(raw) - n + 1, n)) or [0]
+        loudest = frames[-1]
         peak = audioop.max(raw, w)
-        if loudest < BOOST_MIN_FRAME or peak == 0:
-            return audio
-        gain = min(BOOST_MAX, BOOST_PEAK / peak)
+        gain = 1.0
+        if loudest >= BOOST_MIN_FRAME and peak > 0:
+            gain = min(BOOST_MAX, BOOST_PEAK / peak)
+        # 매 녹음마다 소리 크기를 남김: 못 알아들었을 때 마이크 문제(피크 한 자릿수 = 음소거)인지
+        # 작게 들린 건지(최대 수백~2000) 구분하려고. 조용한 방 바닥 소리는 30 안팎.
+        dur = len(raw) / (w * audio.sample_rate)
+        verdict = "무음(마이크 꺼짐?)" if peak < 50 else ("작음" if loudest < BOOST_MIN_FRAME else "보통")
+        log(f"(소리 크기) {dur:.1f}초 최대 {loudest} / 피크 {peak} / 바닥 {frames[len(frames) // 2]} → {verdict}"
+            + (f", {gain:.1f}배 키움" if gain > 1.2 else ""))
         if gain <= 1.2:
             return audio
         return sr.AudioData(audioop.mul(raw, w, gain), audio.sample_rate, w)
@@ -156,25 +167,34 @@ CLIPS_DIR = os.path.join(HERE, "models", "clips")  # 짧은 소리 녹음 (기�
 CLIPS_KEEP = 200
 
 
+RING_VOWELS = (11, 16, 18, 19, 20)  # ㅚ ㅟ ㅡ ㅢ ㅣ
+VOSK_LONG_SEC = 4.0  # 이보다 긴 소리(노래·대화)는 "링 링"처럼 여러 번 부른 경우만 인정
+
+
 def is_ring_syllable(ch: str) -> bool:
-    """'링'처럼 들린 글자인지.
-    - 초성 ㄹ (릉·룀·링 …): 한국어는 ㄹ로 시작하는 말이 드물어서 좋은 단서 → 모음 상관없음
-    - 초성 ㄴ/ㅇ + 모음 ㅣ·ㅢ·ㅚ·ㅟ·ㅡ (님·늰·뇟·읟·읫·읨 …)
-    실제 목소리로 부른 "링"이 Vosk에서 읟/읫/뇟/늰/읨/룀 처럼 나와서 정한 기준 (2026-12-08)."""
+    """'링'처럼 들린 글자인지: 초성 ㄹ/ㄴ/ㅇ + 모음 ㅣ·ㅢ·ㅚ·ㅟ·ㅡ (링·림·름·룀·늠·님·읟·읫 …).
+    실제 목소리로 부른 "링"이 Vosk에서 읟/읫/뇟/늰/읨/룀/늠 처럼 나와서 정한 기준 (2026-12-08).
+    예전엔 ㄹ이면 모음 상관없이 인정했는데, 유튜브 노래의 '룟'·'락'에 반응해서 좁힘."""
     code = ord(ch) - 0xAC00
     if not 0 <= code < 11172:
         return False
     initial, vowel = code // 588, (code % 588) // 28
-    return initial == 5 or (initial in (2, 11) and vowel in (11, 16, 18, 19, 20))
+    return initial in (2, 5, 11) and vowel in RING_VOWELS
 
 
-def looks_like_ring(alternatives) -> bool:
-    """상위 후보 중 하나라도 '링'처럼 들리면 True.
-    - 짧고(3글자 이하) '링'처럼 시작 ("링", "링아", "링 나와")
-    - 또는 모든 글자가 '링'처럼 들림 ("링 링 링" 연달아 부른 경우)"""
-    texts = ["".join(a.split()) for a in alternatives if a.strip()][:VOSK_TOP]
-    return any((len(t) <= VOSK_MAX_SYLL and is_ring_syllable(t[0]))
-               or (len(t) <= 6 and all(is_ring_syllable(c) for c in t)) for t in texts)
+def looks_like_ring(alternatives, sec: float = 0.0) -> bool:
+    """Vosk의 1순위 결과만 봄 (2·3순위까지 보면 노래 소리에도 반응함).
+    - 짧은 소리: 3글자 이하이고 첫 글자가 '링'처럼 들림 ("링", "링아", "링 나와")
+    - 모든 글자가 '링'처럼 들림 ("링 링 링" 연달아 부른 경우)
+    - 4초 넘는 긴 소리는 '링'처럼 들린 글자가 2개 이상 연달아 있을 때만"""
+    texts = ["".join(a.split()) for a in alternatives if a.strip()][:1]
+    if not texts:
+        return False
+    t = texts[0]
+    repeated = 2 <= len(t) <= 6 and all(is_ring_syllable(c) for c in t)
+    if sec > VOSK_LONG_SEC:
+        return repeated
+    return (len(t) <= VOSK_MAX_SYLL and is_ring_syllable(t[0])) or repeated
 
 
 def save_clip(raw: bytes, label: str):
@@ -234,13 +254,143 @@ class RingSpotter:
             self.rec.AcceptWaveform(raw)
             res = json.loads(self.rec.FinalResult())
             alts = [a.get("text", "") for a in res.get("alternatives", [])]
-            hit = looks_like_ring(alts)
+            hit = looks_like_ring(alts, sec)
             log(f"(링 전용 인식기) {sec:.1f}초 {alts[:VOSK_TOP]} → {'호출' if hit else '아님'}")
             save_clip(raw, "hit" if hit else "miss")
             return hit
         except Exception as e:
             log(f"(링 전용 인식기 오류) {e!r}")
             return False
+
+
+# ---------------- 스피커 소리 감지 (유튜브 등) ----------------
+# 2026-12-08 21:02: 유튜브 소리 '늦'을 링 전용 인식기가 "링"으로 착각해 클로드를 엶.
+# 컴퓨터 스피커로 소리가 나오는 중에 녹음된 소리는 링 전용 인식기·추정 호출로 판단하지 않음
+# (구글이 "링"이라고 또렷하게 알아들은 경우만 호출).
+SPEAKER_PEAK = 0.01      # 스피커 출력이 이보다 크면 '소리 나는 중' (0~1)
+SPEAKER_BUSY_RATIO = 0.2  # 녹음 시간 중 이 비율 이상 소리가 났으면 스피커 소리로 봄
+# 스피커 소리가 나는 중에도 사용자가 그보다 크게 부르면 응답 (2026-12-08 사용자 요청).
+# 마이크로 들어온 스피커 소리(배경)의 크기를 기억해 두고, 이번 소리의 가장 큰 부분이 배경보다
+# 이만큼 크면 사람 목소리로 봄 (음량 키우기 전 원래 크기로 비교).
+LOUDER_RATIO = 3.0   # 21:09 실측: 유튜브 소리 300~900, 사용자가 부른 "링" 6214
+BG_WINDOW_SEC = 60   # 최근 이 시간 동안의 배경 크기만 씀
+BG_MIN_COUNT = 3     # 배경 기록이 이보다 적으면 이번 소리 안에서 비교
+SELF_RATIO = 25.0    # 배경 기록이 없을 때: 가장 큰 부분이 이번 소리 중간 크기의 이 배 이상 (실측: 음악 11~18배, 부른 링 72배)
+
+
+def frame_levels(audio):
+    """20ms 구간별 소리 크기 목록 (정렬됨)."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        import audioop
+    raw, w = audio.get_raw_data(), audio.sample_width
+    n = max(w, int(audio.sample_rate * 0.02) * w)
+    return sorted(audioop.rms(raw[i:i + n], w) for i in range(0, len(raw) - n + 1, n)) or [0]
+
+
+class MediaBackground:
+    """스피커 소리가 날 때 마이크에 들어온 소리 크기 기록 → '배경보다 크게 불렀는지' 판단."""
+
+    def __init__(self):
+        import collections
+        self.hist = collections.deque(maxlen=60)  # (시각, 그 소리의 가장 큰 부분)
+
+    def louder(self, levels) -> tuple:
+        now = time.time()
+        recent = sorted(v for t, v in self.hist if now - t <= BG_WINDOW_SEC)
+        loud = levels[-2] if len(levels) > 1 else levels[-1]  # 튀는 잡음 한 구간은 빼고
+        if len(recent) >= BG_MIN_COUNT:
+            bg = recent[len(recent) // 2]
+            ok = loud >= LOUDER_RATIO * bg
+            why = f"크기 {loud} / 배경 {bg} = {loud / max(bg, 1):.1f}배"
+        else:
+            mid = levels[len(levels) // 2]
+            ok = loud >= SELF_RATIO * max(mid, 1)
+            why = f"크기 {loud} / 이번 소리 중간 {mid} = {loud / max(mid, 1):.1f}배 (배경 기록 부족)"
+        return ok, why
+
+    def add(self, levels):
+        self.hist.append((time.time(), levels[-2] if len(levels) > 1 else levels[-1]))
+
+
+class SpeakerMeter:
+    """기본 스피커로 나가는 소리 크기를 0.05초마다 기록 (Windows Core Audio)."""
+
+    def __init__(self):
+        import collections
+        import threading
+        self.samples = collections.deque(maxlen=800)  # 약 40초
+        self.ok = platform.system() == "Windows"
+        if self.ok:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    @staticmethod
+    def _open():
+        import ctypes
+        from ctypes import POINTER, HRESULT, c_float
+        from ctypes.wintypes import DWORD
+        import comtypes
+        from comtypes import GUID, COMMETHOD, IUnknown, CLSCTX_ALL
+
+        class IAudioMeterInformation(IUnknown):
+            _iid_ = GUID("{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+            _methods_ = [COMMETHOD([], HRESULT, "GetPeakValue", (["out"], POINTER(c_float), "pfPeak"))]
+
+        class IMMDevice(IUnknown):
+            _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+            _methods_ = [COMMETHOD([], HRESULT, "Activate",
+                                   (["in"], POINTER(GUID), "iid"), (["in"], DWORD, "dwClsCtx"),
+                                   (["in"], ctypes.c_void_p, "pActivationParams"),
+                                   (["out"], POINTER(POINTER(IUnknown)), "ppInterface"))]
+
+        class IMMDeviceEnumerator(IUnknown):
+            _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            _methods_ = [
+                COMMETHOD([], HRESULT, "EnumAudioEndpoints", (["in"], DWORD), (["in"], DWORD),
+                          (["out"], POINTER(ctypes.c_void_p))),
+                COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint", (["in"], DWORD, "flow"), (["in"], DWORD, "role"),
+                          (["out"], POINTER(POINTER(IMMDevice)), "ppDevice")),
+            ]
+
+        en = comtypes.CoCreateInstance(GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"),
+                                       IMMDeviceEnumerator, CLSCTX_ALL)
+        dev = en.GetDefaultAudioEndpoint(0, 1)  # 출력(스피커), 멀티미디어
+        unk = dev.Activate(ctypes.byref(IAudioMeterInformation._iid_), CLSCTX_ALL, None)
+        return unk.QueryInterface(IAudioMeterInformation)
+
+    def _run(self):
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+        except Exception as e:
+            log(f"(스피커 감지 사용 불가) {e!r}")
+            self.ok = False
+            return
+        meter, opened_at, failed = None, 0.0, False
+        while True:
+            try:
+                if meter is None or time.time() - opened_at > 30:  # 스피커/이어폰 바뀌어도 따라가게
+                    meter, opened_at = self._open(), time.time()
+                    if failed:
+                        log("(스피커 감지 다시 됨)")
+                    failed = False
+                self.samples.append((time.time(), meter.GetPeakValue()))
+            except Exception as e:
+                if not failed:
+                    log(f"(스피커 감지 오류) {e!r}")
+                meter, failed = None, True
+                time.sleep(2)
+            time.sleep(0.05)
+
+    def busy_ratio(self, start: float, end: float) -> float:
+        vals = [v for t, v in list(self.samples) if start <= t <= end]
+        if not vals:
+            return 0.0
+        return sum(v > SPEAKER_PEAK for v in vals) / len(vals)
+
+    def playing(self, start: float, end: float) -> bool:
+        return self.ok and self.busy_ratio(start, end) >= SPEAKER_BUSY_RATIO
 
 
 # ---------------- 호출/종료 문구 기억 ----------------
@@ -289,8 +439,27 @@ class Phrases:
         return [norm(w) for w in self.base.get(key, []) if norm(w)]
 
     def reply(self, kind):
-        options = self.base.get(f"{kind}_replies") or (["네, 클로드 열게요."] if kind == "call" else ["네, 수고하셨어요."])
+        default = {"call": "네, 클로드 열게요.", "goodbye": "네, 수고하셨어요.",
+                   "dictate": "네, 말씀하세요. 다 쳐 넣을게요."}
+        options = self.base.get(f"{kind}_replies") or [default.get(kind, "네.")]
         return random.choice(options)
+
+    def is_dictate_stop(self, text: str) -> bool:
+        n = norm(text)
+        woke, rest = self.split_wake_word(text)
+        if woke:
+            n = norm(rest)
+        return bool(n) and n in self._list("dictate_stop")
+
+    def is_command(self, text: str) -> bool:
+        """'○○ 틀어 줘', '○○ 해' 처럼 지시로 끝나는 말인지."""
+        n = norm(text)
+        return len(n) >= 3 and any(n.endswith(e) for e in self._list("command_endings"))
+
+    def strip_wake_word(self, text: str) -> str:
+        """받아쓸 때 앞에 붙은 "링"은 빼고 넣음."""
+        woke, rest = self.split_wake_word(text)
+        return rest if woke else text.strip()
 
     def split_wake_word(self, text: str):
         """문장이 호출어로 시작하면 (True, 나머지 명령) 반환."""
@@ -309,6 +478,12 @@ class Phrases:
             return None, ""
         if any(w in n for w in self._list("goodbye")) or n in self.learned["goodbye"]:
             return "goodbye", ""
+        starts = self._list("dictate_start")
+        if n in starts:
+            return "dictate", ""  # "받아써"만 들린 경우
+        woke, command = self.split_wake_word(text)
+        if woke and norm(command) in starts:
+            return "dictate", ""  # "링, 받아써"
         if n in self._list("call") or n in self.learned["call"]:
             return "call", ""  # "링"이 묻혀서 "나와"만 들린 경우 등
         woke, command = self.split_wake_word(text)
@@ -525,6 +700,7 @@ def open_terminal(command: str = ""):
         subprocess.Popen([shell, "-Command",
                           f"$Host.UI.RawUI.WindowTitle='{TERMINAL_TITLE}'; {claude_cmd}"],
                          cwd=home, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    _last_open[0] = time.time()
     log(f"(터미널 실행) {claude_cmd}")
     if _bring_to_front(TERMINAL_TITLE):
         log("(창 표시) 새 창을 맨 앞으로 가져왔어요")
@@ -619,6 +795,22 @@ def focus_existing_claude(command: str = "") -> bool:
     except Exception as e:
         log(f"(기존 창 확인 실패) {e!r}")
         return False
+
+
+_last_open = [0.0]  # 링이 마지막으로 새 클로드 창을 연 시각
+CLAUDE_BOOT_SEC = 5.0  # 새 창의 claude가 입력을 받을 준비가 될 때까지 기다릴 시간
+
+
+def type_to_claude(text: str):
+    """말한 내용을 클로드 창에 쳐 넣고 엔터. 창이 없으면 새로 열면서 첫 질문으로 전달."""
+    text = text.strip()
+    if not text:
+        return
+    wait = CLAUDE_BOOT_SEC - (time.time() - _last_open[0])
+    if wait > 0:  # 방금 연 창이면 claude가 뜰 때까지 잠깐 기다림
+        time.sleep(wait)
+    if not focus_existing_claude(text):
+        open_terminal(text)
 
 
 def _process_table() -> dict:
@@ -763,17 +955,56 @@ def main():
 
     phrases = Phrases()
     spotter = RingSpotter()
+    speaker = SpeakerMeter()
+    media_bg = MediaBackground()
     speak("링이 준비됐어요. 링이라고 불러주세요.")
     errors = 0
+    dictating, last_dictation = False, 0.0
+    unclear_at, pending = 0.0, []  # 못 알아들은 짧은 소리(아마 "링") 시각, 그 뒤에 들린 말들
     while True:
         try:
-            audio = boost(listen_audio(recognizer, mic))
+            raw_audio = listen_audio(recognizer, mic)
+            audio = boost(raw_audio)
             errors = 0
             if audio is None:
                 continue
+            heard_end = time.time()
+            clip_sec = len(audio.frame_data) / (audio.sample_rate * audio.sample_width)
+            media = speaker.playing(heard_end - clip_sec - 0.5, heard_end)  # 녹음 중 스피커에서 소리가 났는지
+            levels = frame_levels(raw_audio) if media else None
+            if dictating and time.time() - last_dictation > DICTATE_IDLE_SEC:
+                dictating = False
+                log(f"(받아쓰기 자동 종료) {DICTATE_IDLE_SEC // 60}분 동안 말이 없었음")
             alts = recognize(recognizer, audio)
+            if dictating:  # 받아쓰기 중: 들린 말을 전부 클로드 창에 입력
+                if not alts:
+                    continue
+                phrases.reload()
+                text = alts[0]
+                log(f"(받아쓰기 들림) {text}")
+                if phrases.is_dictate_stop(text):
+                    dictating = False
+                    beep()
+                    speak("받아쓰기 끝낼게요.")
+                    continue
+                if phrases.classify_alts(alts[:1])[0] != "goodbye":
+                    type_to_claude(phrases.strip_wake_word(text))
+                    last_dictation = time.time()
+                    continue
+                dictating = False  # "수고했어" → 받아쓰기도 끝내고 아래에서 창 닫기
             if not alts:
+                if media:  # 유튜브 등 스피커 소리 중 → 그 소리보다 크게 부른 경우만 판단
+                    loud, why = media_bg.louder(levels)
+                    if not loud:
+                        media_bg.add(levels)
+                        log(f"(스피커 소리 재생 중) {clip_sec:.1f}초 배경 소리로 보고 무시 ({why})")
+                        continue
+                    log(f"(스피커 소리보다 큼) {why} → 링인지 들어봄")
                 if not spotter.heard_ring(audio):  # 구글이 못 알아들은 짧은 "링"
+                    if media:  # 링이 아니었던 스피커 소리 → 배경 크기로 기억
+                        media_bg.add(levels)
+                    if clip_sec <= UNCLEAR_MAX_SEC:
+                        unclear_at, pending = time.time(), []  # 묻힌 "링"일 수도 있음
                     continue
                 kind, command, heard = "call", "", "(링 전용 인식기)"
             else:
@@ -790,25 +1021,58 @@ def main():
                 else:
                     speak("닫을 클로드 창이 없어요.")
                 continue
+            if kind == "dictate" and args.mode == "terminal":
+                beep()
+                log("(받아쓰기 시작)")
+                if not focus_existing_claude():
+                    open_terminal()
+                speak(phrases.reply("dictate"))
+                dictating, last_dictation = True, time.time()
+                continue
+            if kind is None and args.mode == "terminal" and time.time() - unclear_at <= UNCLEAR_WINDOW_SEC:
+                # 바로 전에 못 알아들은 짧은 소리 + 지시로 끝나는 말 → "링"이 묻힌 것으로 봄
+                pending.append(heard)
+                if phrases.is_command(heard):
+                    kind, command = "call", " ".join(pending)
+                    unclear_at, pending = 0.0, []
+                    log(f"(추정 호출) 앞의 못 알아들은 소리를 '링'으로 봄 → {command!r}")
             if kind != "call":
                 log("(호출어 아님) 무시")
                 phrases.remember_miss(alts)
+                if media:  # 유튜브 말소리 등 → 배경 크기로 기억
+                    media_bg.add(levels)
                 continue
             log(f"(호출됨) 명령={command!r}")
 
             if args.mode == "terminal":  # "링" → 바로 새 터미널 창 열기
                 beep()
-                if command.replace(" ", "") in ("종료", "그만", "꺼져", "끝"):
+                if command.replace(" ", "") in ("종료", "꺼져"):
                     speak("링을 종료할게요.")
                     break
                 new_window = any(w in command.replace(" ", "") for w in ("새창", "새로열어", "하나더"))
                 if not new_window and focus_existing_claude(command):  # 이미 열려 있으면 그 창으로
-                    speak("네, 여기 있어요.")
-                    phrases.learn("call", alts, command)
-                    continue
-                speak(phrases.reply("call"))
-                open_terminal("" if new_window else command)
+                    speak("네." if not command else "네, 넣었어요.")
+                else:
+                    speak(phrases.reply("call"))
+                    open_terminal("" if new_window else command)
                 phrases.learn("call", alts, command)
+                if not command:  # "링"만 불렀으면 → 이어서 하는 말을 그 창에 쳐 넣음
+                    follow = listen_all(recognizer, mic, timeout=FOLLOW_UP_SEC, phrase_limit=15)
+                    if follow:
+                        phrases.reload()
+                        fkind, fcmd, ftext = phrases.classify_alts(follow)
+                        log(f"(이어서 들림) {ftext}")
+                        if fkind == "dictate":
+                            log("(받아쓰기 시작)")
+                            speak(phrases.reply("dictate"))
+                            dictating, last_dictation = True, time.time()
+                        elif fkind == "goodbye":
+                            if close_terminals():
+                                speak(phrases.reply("goodbye"))
+                        elif fkind == "call" and not fcmd:
+                            pass  # "링 링"처럼 또 부른 것
+                        else:
+                            type_to_claude(fcmd if fkind == "call" else follow[0])
                 continue
 
             if not command:  # "링"만 부른 경우 → 명령을 이어서 받음
