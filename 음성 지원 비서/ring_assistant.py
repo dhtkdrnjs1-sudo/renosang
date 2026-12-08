@@ -76,13 +76,23 @@ def beep():
 
 
 # ---------------- 음성 인식 ----------------
-def listen_all(recognizer, mic, timeout=None, phrase_limit=8):
-    """들은 말의 인식 후보 목록을 반환 (못 알아들으면 빈 목록)."""
+def listen_audio(recognizer, mic, timeout=None, phrase_limit=8):
+    """마이크에서 말 한 덩어리를 녹음 (시간 초과면 None)."""
     with mic as source:
         try:
-            audio = recognizer.listen(source, timeout=timeout, phrase_time_limit=phrase_limit)
+            return recognizer.listen(source, timeout=timeout, phrase_time_limit=phrase_limit)
         except sr.WaitTimeoutError:
-            return []
+            return None
+
+
+def listen_all(recognizer, mic, timeout=None, phrase_limit=8):
+    """들은 말의 인식 후보 목록을 반환 (못 알아들으면 빈 목록)."""
+    audio = listen_audio(recognizer, mic, timeout, phrase_limit)
+    return recognize(recognizer, audio) if audio else []
+
+
+def recognize(recognizer, audio):
+    """구글 음성 인식 → 후보 목록 (못 알아들으면 빈 목록)."""
     try:
         # 후보 여러 개를 받음 ("링"처럼 짧은 말은 1순위가 엉뚱하게 나오는 경우가 많음)
         result = recognizer.recognize_google(audio, language=LANG, show_all=True)
@@ -102,6 +112,77 @@ def listen_all(recognizer, mic, timeout=None, phrase_limit=8):
 def listen(recognizer, mic, timeout=None, phrase_limit=8):
     alts = listen_all(recognizer, mic, timeout, phrase_limit)
     return alts[0] if alts else ""
+
+
+# ---------------- "링" 전용 인식기 (오프라인, Vosk) ----------------
+# 구글은 "링" 한 글자처럼 짧은 말을 자주 아예 못 알아들음(빈 결과).
+# 그럴 때만 컴퓨터 안의 한국어 모델로 다시 들어보고, "링"과 비슷한 소리면 호출로 인정.
+VOSK_DIR = os.path.join(HERE, "models")
+VOSK_MODEL = "vosk-model-small-ko-0.22"
+VOSK_MAX_SEC = 2.5   # 이보다 긴 소리는 "링" 한마디가 아니라고 봄
+VOSK_MAX_SYLL = 3    # "링" / "링아" / "링 나와" 정도까지만
+
+
+def is_ring_syllable(ch: str) -> bool:
+    """초성 ㄹ/ㄴ + 중성 ㅣ (링·린·림·님·니 …). 모델이 "링"의 받침을 자주 다르게 들어서 받침은 안 봄."""
+    code = ord(ch) - 0xAC00
+    if not 0 <= code < 11172:
+        return False
+    return code // 588 in (2, 5) and (code % 588) // 28 == 20
+
+
+def looks_like_ring(alternatives) -> bool:
+    """후보들 중 1순위가 '링'처럼 시작하고, 후보 절반 이상이 그러면 True."""
+    texts = ["".join(a.split()) for a in alternatives if a.strip()]
+    if not texts or len(texts[0]) > VOSK_MAX_SYLL:
+        return False
+    ok = [t for t in texts if is_ring_syllable(t[0])]
+    return is_ring_syllable(texts[0][0]) and len(ok) * 2 >= len(texts)
+
+
+class RingSpotter:
+    def __init__(self):
+        self.rec = None
+        try:
+            import vosk
+            vosk.SetLogLevel(-1)
+            path = os.path.join(VOSK_DIR, VOSK_MODEL)
+            if not os.path.isdir(path):
+                log(f"(링 전용 인식기 없음) {path} — install.bat 로 받으세요")
+                return
+            # Vosk(Kaldi)는 한글이 든 절대 경로를 못 열어서, 폴더로 이동해 상대 경로로 불러옴
+            cwd = os.getcwd()
+            os.chdir(VOSK_DIR)
+            try:
+                model = vosk.Model(VOSK_MODEL)
+            finally:
+                os.chdir(cwd)
+            # 단어를 '한글 한 글자' 전부로 제한 → 짧은 소리를 글자 단위로 비교하기 좋음
+            grammar = [chr(c) for c in range(0xAC00, 0xD7A4)]
+            self.rec = vosk.KaldiRecognizer(model, 16000, json.dumps(grammar, ensure_ascii=False))
+            self.rec.SetMaxAlternatives(5)
+            log("(링 전용 인식기 준비됨)")
+        except Exception as e:
+            log(f"(링 전용 인식기 사용 불가) {e!r}")
+            self.rec = None
+
+    def heard_ring(self, audio) -> bool:
+        if not self.rec or audio is None:
+            return False
+        try:
+            raw = audio.get_raw_data(convert_rate=16000, convert_width=2)
+            if len(raw) / 32000 > VOSK_MAX_SEC:
+                return False
+            self.rec.Reset()
+            self.rec.AcceptWaveform(raw)
+            res = json.loads(self.rec.FinalResult())
+            alts = [a.get("text", "") for a in res.get("alternatives", [])]
+            hit = looks_like_ring(alts)
+            log(f"(링 전용 인식기) {alts[:3]} → {'호출' if hit else '아님'}")
+            return hit
+        except Exception as e:
+            log(f"(링 전용 인식기 오류) {e!r}")
+            return False
 
 
 # ---------------- 호출/종료 문구 기억 ----------------
@@ -534,16 +615,23 @@ def main():
     mic = open_microphone(recognizer)
 
     phrases = Phrases()
+    spotter = RingSpotter()
     speak("링이 준비됐어요. 링이라고 불러주세요.")
     errors = 0
     while True:
         try:
-            alts = listen_all(recognizer, mic)
+            audio = listen_audio(recognizer, mic)
             errors = 0
-            if not alts:
+            if audio is None:
                 continue
-            phrases.reload()  # phrases.json을 고쳤으면 바로 반영
-            kind, command, heard = phrases.classify_alts(alts)
+            alts = recognize(recognizer, audio)
+            if not alts:
+                if not spotter.heard_ring(audio):  # 구글이 못 알아들은 짧은 "링"
+                    continue
+                kind, command, heard = "call", "", "(링 전용 인식기)"
+            else:
+                phrases.reload()  # phrases.json을 고쳤으면 바로 반영
+                kind, command, heard = phrases.classify_alts(alts)
             log(f"(들림) {heard}")
             if kind == "goodbye":
                 if args.mode != "terminal":
