@@ -1,5 +1,5 @@
 # 링의 아침 경제 브리핑을 윈도우 작업 스케줄러에 등록한다.
-# - "링 경제 브리핑"      : 매일 08:30 시작 (자료 수집 + Claude 작성) → 09:00 정각 텔레그램 전송
+# - "링 경제 브리핑"      : 매일 06:30 시작 (자료 수집 + Claude 작성) → 07:00 정각 텔레그램 전송
 #                          절전 중이면 깨워서 실행, 그 시각에 꺼져 있었으면 켜지자마자 실행
 # - "링 브리핑 피드백 수집": 2시간마다 텔레그램 답장을 모음 (텔레그램은 24시간만 보관)
 # 해제: remove_briefing.ps1
@@ -17,8 +17,8 @@ $settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -AllowSt
     -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
-$briefAction = New-ScheduledTaskAction -Execute $py -Argument "`"$script`" brief --send-at 09:00" -WorkingDirectory $dir
-$briefTrigger = New-ScheduledTaskTrigger -Daily -At "08:30"
+$briefAction = New-ScheduledTaskAction -Execute $py -Argument "`"$script`" brief --send-at 07:00" -WorkingDirectory $dir
+$briefTrigger = New-ScheduledTaskTrigger -Daily -At "06:30"
 Register-ScheduledTask -TaskName "링 경제 브리핑" -Action $briefAction -Trigger $briefTrigger `
     -Settings $settings -Principal $principal -Force | Out-Null
 
@@ -29,4 +29,4 @@ $fbSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBa
 Register-ScheduledTask -TaskName "링 브리핑 피드백 수집" -Action $fbAction -Trigger $fbTrigger `
     -Settings $fbSettings -Principal $principal -Force | Out-Null
 
-Write-Host "등록 완료: 매일 08:30 '링 경제 브리핑'(09:00 전송), 2시간마다 '링 브리핑 피드백 수집'"
+Write-Host "등록 완료: 매일 06:30 '링 경제 브리핑'(07:00 전송), 2시간마다 '링 브리핑 피드백 수집'"
