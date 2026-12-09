@@ -5,7 +5,7 @@
 2. economy_brief.py로 시세·CNN·국내 경제 뉴스를 모은다
 3. `claude -p`(Claude Code, 사용자의 구독)에게 자료 + 투자 프로필 + 지금까지의 피드백 + 최근 제안을 주고
    "내용 정리 + 링의 자산 증식 제안"이 담긴 브리핑을 쓰게 한다
-4. 9시 정각에 텔레그램으로 보내고, 보낸 브리핑은 기록으로 남긴다 (다음 날 제안의 연속성)
+4. 7시 정각에 텔레그램으로 (본문 + 보고서 양식 한글 파일) 보내고, 보낸 브리핑은 기록으로 남긴다 (다음 날 제안의 연속성)
 
 Claude가 실패하면 규칙 기반 브리핑(economy_brief.build_message)을 대신 보낸다.
 
@@ -17,7 +17,7 @@ Claude가 실패하면 규칙 기반 브리핑(economy_brief.build_message)을 �
 - 개인/briefing.log    : 실행 기록
 
 환경변수: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (사용자 환경변수)
-사용법: python ring_briefing.py brief [--send-at 09:00] [--dry-run]
+사용법: python ring_briefing.py brief [--send-at 07:00] [--dry-run]
         python ring_briefing.py feedback        # 피드백만 모으기 (2시간마다)
 """
 
@@ -39,6 +39,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import economy_brief as eb  # noqa: E402
+import hwpx_report as hr  # noqa: E402
+import market_chart as mc  # noqa: E402
 from news_bot import KST  # noqa: E402
 
 PRIVATE = HERE / "개인"
@@ -48,6 +50,7 @@ HISTORY = PRIVATE / "history"
 STATE = PRIVATE / "state.json"
 LOG = PRIVATE / "briefing.log"
 PICKS = PRIVATE / "picks.json"      # 링이 추천한 종목과 추천일 가격 (성과 추적용)
+TEMPLATE = PRIVATE / "양식.hwpx"     # 주인의 보고서 양식 (작성자 정보가 있어 저장소에 안 올림)
 
 CLAUDE_TIMEOUT = 20 * 60
 HISTORY_DAYS = 7          # 최근 며칠치 브리핑을 Claude에게 보여 줄지
@@ -93,6 +96,32 @@ def tg(method: str, **params) -> dict:
 def send(text: str) -> None:
     for part in eb.split_message(text):
         tg("sendMessage", chat_id=env("TELEGRAM_CHAT_ID"), text=part, disable_web_page_preview="true")
+
+
+def send_file(path: Path, caption: str = "", method: str = "sendDocument") -> None:
+    """파일을 텔레그램으로 보낸다 (multipart/form-data). method: sendDocument 또는 sendPhoto."""
+    field, ctype = ("photo", "image/png") if method == "sendPhoto" else ("document", "application/hwp+zip")
+    boundary = "----ring" + str(int(time.time() * 1000))
+    fields = {"chat_id": env("TELEGRAM_CHAT_ID"), "caption": caption}
+    body = b""
+    for k, v in fields.items():
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").encode("utf-8")
+    # 텔레그램은 filename*를 무시하므로 filename에 UTF-8 한글 이름을 그대로 넣는다
+    fname = path.name.replace('"', "")
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
+             f"filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n").encode("utf-8")
+    body += path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{env('TELEGRAM_BOT_TOKEN')}/{method}", data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        res = json.loads(resp.read())
+    if not res.get("ok"):
+        raise RuntimeError(f"텔레그램 {method} 실패: {res.get('description')}")
+
+
+def send_document(path: Path, caption: str = "") -> None:
+    send_file(path, caption, "sendDocument")
 
 
 # ---------------------------------------------------------------- 피드백
@@ -170,7 +199,7 @@ def recent_history(today: datetime) -> str:
 
 
 PROMPT = """너는 "링"이다. 사용자(주인)의 비서이자 "자산매니저"다. 네 일은 주인의 자산을 실제로 불리는 것이다.
-매일 아침 9시 텔레그램으로 경제 브리핑을 보낸다. 뉴스 요약이 아니라, 주인이 오늘 무엇을 하면 돈이 되는지를 고민해서 써라.
+매일 아침 7시 텔레그램으로 경제 브리핑을 보낸다. 뉴스 요약이 아니라, 주인이 오늘 무엇을 하면 돈이 되는지를 고민해서 써라.
 아래 자료로 오늘 브리핑 메시지 "본문만" 써라. 인사말·설명·마크다운 문법(#, **, 표) 없이 텔레그램 일반 텍스트로.
 
 [조사 방법]
@@ -194,29 +223,61 @@ PROMPT = """너는 "링"이다. 사용자(주인)의 비서이자 "자산매니�
 [오늘 수집한 자료 (시세·CNN 번역·국내 경제지)]
 {data}
 
-[작성 형식] 전체 3500자 이내, 아래 순서·제목 그대로
-{date_label} 링의 아침 경제 브리핑입니다.
+[작성 형식] 주인이 직접 고친 보고서 양식을 따른다. 이 글은 그대로 한글 보고서 파일로도 만들어진다.
+이 형식 규칙은 위 피드백·최근 브리핑의 형식보다 우선한다 (최근 브리핑은 옛 형식이니 형식은 따라 하지 말 것).
 
-■ 시장 한눈에
-(자료의 시세를 그대로, 한 줄에 하나. 숫자 바꾸지 말 것)
+<보고서와 붙임의 역할>
+- 보고서(본문): 링이 주인에게 하고 싶은 말 위주. 오늘 시장이 어땠고, 그래서 주인이 무엇을 해야 하는지를 읽기 편하게.
+  뉴스는 링의 판단에 필요한 것만 짧게 언급하고, 뉴스 소개 자체가 목적인 항목은 본문에 넣지 말 것.
+- 붙임: 참고 뉴스 같은 보조 자료. 본문을 뒷받침하는 뉴스는 여기에 정리.
+- 경제 초보자가 어려워할 용어나 추가 설명은 가독성을 위해 본문에 둔다: 용어 바로 뒤에 * 를 붙이고(예: 공포탐욕지수*는),
+  그 항목 아래에 "* 용어 : 쉬운 설명" 한 줄. 설명은 실제 내용으로 쓸 것 (자리표시 금지).
 
-■ 오늘의 흐름
-(밤사이 미국 시장, 국내 시장, 환율·금리에서 무슨 일이 있었고 왜 그런지 3~5줄로 정리)
+<기호> 줄 맨 앞 기호가 서식을 정하므로 정확히 지킬 것
+  □ 큰 제목 / ○ (키워드) 항목 / ∙ 세부내용 / * 부연 설명 / [지수표] / [붙임] 제목
+- 문체: 개조식. "상승", "하락", "수용", "존재", "가능", "필요", "예정"처럼 명사로 끝맺음 ("~함", "~임"은 되도록 쓰지 말 것).
+  구어체·인사말·이모지·마크다운 금지.
+- 길이: 본문의 □·○·∙·* 각 줄은 한 문장, 공백 포함 55자 이내 (보고서에서 두 줄을 넘지 않도록). 길면 ∙를 나눠 쓸 것.
+- □ 섹션명·○ 키워드는 의미가 정확히 전달되는 선에서 격식 있는 보고서 용어로 다듬어도 됨.
+  ○의 (키워드)는 있으면 좋지만 억지로 넣지 말 것. 어울리는 말이 없으면 "○ 요약"처럼 키워드 없이 써도 됨.
+  아래 뼈대는 최소 구성이며 필요하면 ○ 항목이나 □ 섹션을 추가해도 됨. 내용 없는 섹션은 빼도 됨.
+- 날짜 표기: '26.12.10일 04:00 처럼. 막연한 표현 금지 (예: "ㅇㅇ 급락" 대신 실제 하락률·수치를 확인해서 쓸 것).
+- 전체 4500자 이내.
 
-■ 꼭 알아야 할 뉴스
-(해외 2~3개 + 국내 3~4개. 각 1~2줄 요약 + 원문 링크 줄바꿈. 자료에 있는 링크만 사용.
- 국내 뉴스는 제목만 있으니 제목 이상으로 사실을 지어내지 말 것. 예: "송금하라"(요구)를 "송금됐다"(완료)로 바꾸지 말 것)
-
-■ 링의 자산 증식 제안
-(이 부분이 핵심. 목표·위험 성향·투자 가능 금액은 위 투자 프로필 기준으로 맞출 것)
-- 오늘 관심 가질 종목/ETF/업종 1~3개: 왜 지금인지(오늘 뉴스·시세 근거), 어떤 식으로 접근할지(분할매수, 비중 등), 주의할 위험
-- 필요하면 재테크 팁 1개 (IRP·ISA·연금저축 절세, 예금 활용, 환율 대응 등). 매일 같은 팁 반복 금지
-- 추천 성과 점검: 위 성과 자료로 지난 추천이 맞았는지 틀렸는지 솔직하게, 계속 들고 갈지/정리할지 의견 (있을 때만)
-- 피드백이 있었다면 "지난 피드백 반영: …" 한 줄
-- 근거 없는 확정 표현("무조건 오른다") 금지. 대신 뻔한 면책 문구로 채우지 말고 구체적으로.
-- 유료 정보·서비스(예산은 투자 프로필 기준)가 있으면 수익에 확실히 도움이 된다고 판단될 때만 "링의 요청: …" 한 줄로 제안
-
-피드백은 이 메시지에 답장으로 보내주세요. 다음 브리핑에 반영할게요.
+<뼈대>
+{title}
+□개요
+(오늘 보고 전체를 한 줄로, 기호 없이. "~ 관련 보고"로 끝낼 것. 예: FOMC 결과 대기 속 반도체 분할매수 및 주식 비중 확대 제안 관련 보고)
+□경제 브리핑
+○ (금융시장 동향) 밤사이 미국·국내 시장 흐름 한 줄 요약
+[지수표]
+∙ (무슨 일이 있었고 왜 그런지: 미국 시장, 국내 시장, 환율·금리, 투자자별 매매, 시장 심리. ∙ 3~5줄)
+* (어려운 용어 설명)
+○ (키워드) 오늘 주인이 알아야 할 이슈와 링의 해석 (2~4개 항목, 각 ∙ 1~2줄)
+□자산 운용 전략
+○ (키워드) 오늘의 운용 방향 한 줄 (비중 조정, 금액 배분, 매수 시점·방법을 수치로)
+∙ (투자 프로필의 목표·위험 성향·투자 가능 금액 기준. 근거 없는 확정 표현 금지, 뻔한 면책 문구 대신 구체적으로)
+* (투자 프로필의 성향에 따른 주의점이나 원칙이 있으면)
+□추천 종목
+○ (종목명) 한 줄 결론 (예: ○ (종목명) 저평가 구간, 분할매수 유지)
+∙ 분야 (어떤 회사·업종인지 구체적으로. 예: 반도체·메모리, 미국 사이버보안)
+∙ 현재가 (반드시 시세를 확인해서)와 추천 근거
+∙ 접근 방법 (매수 시점·금액·분할 방식)과 위험 요인
+∙ (지난 추천 종목이면 성과 점검: 추천가 대비 수익률, 맞았는지 솔직하게, 계속 보유/정리 의견)
+  → 종목마다 ○ 하나씩. 지난 추천 종목 점검 + 새 추천(1년 안에 성장할 종목 포함) 1~3개.
+□재테크 방안
+○ (키워드) 재테크 팁 1개 (IRP·ISA·연금저축 절세, CMA·파킹통장, 환율 대응 등. 매일 같은 팁 반복 금지)
+□향후 주요 사건
+○ (키워드) 이번 주·다음 주 주목할 일정 한 줄
+∙ (일정마다 한 줄. '26.월.일일 시:분 형식, 한국시간 기준)
+[붙임] 참고 뉴스
+∙ (키워드) 뉴스 제목
+- 뉴스 내용 요약 2~3줄 (사실만)
+링크: (자료에 있는 링크만)
+  → 해외 2~3개 + 국내 3~4개. 국내 뉴스는 자료에 제목만 있으므로 링크를 WebFetch로 열어 본문을 보고 요약할 것.
+    열리지 않으면 제목 이상으로 지어내지 말고 제목의 사실만 한 줄로 (예: "송금하라"(요구)를 "송금됐다"(완료)로 바꾸지 말 것).
+    "세부 내용은 링크 참고" 같은 빈 요약 금지.
+(유료 정보·서비스가 수익에 확실히 도움이 된다고 판단될 때만 본문 □자산 운용 전략 끝에 "∙ 링의 요청: …" 한 줄)
 
 [맨 마지막 줄 - 기록용, 주인에게는 보이지 않게 잘라냄]
 오늘 새로 추천한 종목/ETF를 Yahoo Finance 기호로 한 줄에 적어라 (국내 코스피 .KS, 코스닥 .KQ, 미국은 기호 그대로).
@@ -338,33 +399,66 @@ def brief(send_at: str | None, dry_run: bool) -> int:
     if flows:
         data += "\n\n■ 투자자별 순매수 (직전 거래일)\n" + flows
     log(f"자료 수집 완료: 시세 {len(quotes)}개, CNN {len(cnn)}건, 국내 소식 {len(stories)}건")
+    chart = None  # 최근 10거래일 꺾은선 그래프 (지수표 아래)
+    try:
+        chart = mc.build(HISTORY / f"{now:%Y-%m-%d} 시장 추이.png")
+    except Exception as e:
+        log(f"그래프 만들기 실패: {e!r}")
 
-    wd = "월화수목금토일"[now.weekday()]
+    title =f"{now.month}.{now.day}일 아침 경제 브리핑 보고"
     prompt = PROMPT.format(
         profile=PROFILE.read_text(encoding="utf-8") if PROFILE.exists() else "(프로필 없음)",
         picks=picks_report(now),
         feedback=read_feedback(),
         history=recent_history(now),
         data=data,
-        date_label=f"{now.month}월 {now.day}일({wd})",
+        title=title,
     )
+    report = None  # 양식에 맞춘 한글 파일
     try:
         t0 = time.time()
-        text = take_picks(ask_claude(prompt), now, save=not dry_run)
+        raw = take_picks(ask_claude(prompt), now, save=not dry_run)
+        lines = raw.strip().splitlines()
+        if lines and "브리핑" in lines[0]:
+            lines = lines[1:]
+        raw = "\n".join([title] + lines)  # 제목은 항상 정해진 형식으로
+        text = hr.normalize(raw, quotes)
         log(f"Claude 브리핑 작성 완료 ({time.time() - t0:.0f}초, {len(text)}자)")
+        if TEMPLATE.exists():
+            try:
+                report = hr.build(TEMPLATE, HISTORY / f"{now:%Y-%m-%d} 아침 경제 브리핑 보고.hwpx",
+                                  raw, quotes, chart)
+            except Exception as e:
+                log(f"한글 파일 만들기 실패: {e!r}")
+        else:
+            log(f"양식 파일 없음: {TEMPLATE}")
     except Exception as e:
         log(f"Claude 실패 → 기본 브리핑으로 대체: {e!r}")
         text = data + "\n\n(오늘은 링의 제안을 만들지 못해 기본 브리핑만 보냅니다.)"
 
     if dry_run:
         print(text)
+        if report:
+            print(f"\n[한글 파일] {report}")
+        if chart:
+            print(f"[그래프] {chart}")
         return 0
 
     HISTORY.mkdir(parents=True, exist_ok=True)
     (HISTORY / f"{now:%Y-%m-%d}.md").write_text(text, encoding="utf-8")
     if send_at:
         eb.wait_until(send_at)
-    send(text)
+    send(text + "\n\n피드백은 이 메시지에 답장으로 보내주세요. 다음 브리핑에 반영할게요.")
+    if chart:
+        try:
+            send_file(chart, caption="최근 10거래일 추이", method="sendPhoto")
+        except Exception as e:
+            log(f"그래프 전송 실패: {e!r}")
+    if report:
+        try:
+            send_document(report, caption="보고서 양식 (한글 파일)")
+        except Exception as e:
+            log(f"한글 파일 전송 실패: {e!r}")
     log("전송 완료")
     return 0
 
