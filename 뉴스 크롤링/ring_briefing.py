@@ -41,7 +41,10 @@ sys.path.insert(0, str(HERE))
 import economy_brief as eb  # noqa: E402
 import hwpx_report as hr  # noqa: E402
 import market_chart as mc  # noqa: E402
+import strategy as sg  # noqa: E402
 from news_bot import KST  # noqa: E402
+
+DRAFT_START = "2027-01"   # 이 달부터 매달 첫 브리핑에 초안 모의 포트폴리오 점검을 넣는다
 
 PRIVATE = HERE / "개인"
 PROFILE = PRIVATE / "profile.md"
@@ -214,6 +217,29 @@ PROMPT = """너는 "링"이다. 사용자(주인)의 비서이자 "자산매니�
 [지금까지 링이 추천한 종목의 성과 (추천일 가격 → 현재 가격)]
 {picks}
 
+[링의 종목 선정 기준 - v4 초안 (2010~2026 모의투자 공부 결과)]
+목표: 손실 나는 달을 줄이고 손실 폭을 작게 유지하면서 수익 극대화.
+- 시장 필터(최우선): 국내는 코스피가 50일선 위 + 최근 1달 상승, 나스닥은 나스닥이 100일선 위 + 최근 1달 상승일 때만 신규 매수.
+  미통과면 신규 매수 보류(현금·관심 목록만). 이 규칙이 하락장 손실을 막은 핵심.
+- 국내 종목: 12개월 상승률(최근 1달 제외), 52주 신고가 근접, 분야 흐름, 200일선 위 추세가 높은 종목 상위 4개 70% + 코스피 ETF 30%.
+- 나스닥 종목: 6개월 상승률, 52주 신고가 근접, 3개월 상승률·상승 가속이 높고 6개월 상승률 플러스인 상위 3개.
+- 손실 관리: 종목 고점 대비 국내 -12%·나스닥 -8%면 매도. 그달 계좌 손실이 국내 -3%·나스닥 -5%면 그달은 현금.
+- 성장 분야 판단 순서: 1) 사회 흐름 신호(기술 전환·정책·빅테크 설비투자·공급 부족) 2) 상류 확인(장비·부품·소재 수주와 실적)
+  3) 가격 확인(그 분야 종목 다수가 200일선 위, 분야 흐름 상위). 3단계 전에는 관심 목록에만 두고 매수 추천 금지.
+- 공부에서 확인된 사실: 저변동성 종목 고르기는 성장주를 거의 못 골랐음. 나스닥은 2020년 이후 분야 흐름이 가장 잘 맞음.
+
+[선정 기준 신호 (오늘 시세로 계산, 국내·나스닥)]
+{signals}
+
+[1주 성과 검토 대상 (추천 후 7일 지난 종목)]
+{review_due}
+
+[판단 검증 대상 (1주 전에 링이 내린 판정이 맞았는지)]
+{meta_due}
+
+[추천 성과 통계]
+{review_stats}
+{monthly_block}
 [사용자 피드백 (지금까지 전부, 오래된 순) - 반드시 반영. 최근 피드백이 우선]
 {feedback}
 
@@ -242,7 +268,7 @@ PROMPT = """너는 "링"이다. 사용자(주인)의 비서이자 "자산매니�
   ○의 (키워드)는 있으면 좋지만 억지로 넣지 말 것. 어울리는 말이 없으면 "○ 요약"처럼 키워드 없이 써도 됨.
   아래 뼈대는 최소 구성이며 필요하면 ○ 항목이나 □ 섹션을 추가해도 됨. 내용 없는 섹션은 빼도 됨.
 - 날짜 표기: '26.12.10일 04:00 처럼. 막연한 표현 금지 (예: "ㅇㅇ 급락" 대신 실제 하락률·수치를 확인해서 쓸 것).
-- 전체 4500자 이내.
+- 전체 6500자 이내.
 
 <뼈대>
 {title}
@@ -254,17 +280,38 @@ PROMPT = """너는 "링"이다. 사용자(주인)의 비서이자 "자산매니�
 ∙ (무슨 일이 있었고 왜 그런지: 미국 시장, 국내 시장, 환율·금리, 투자자별 매매, 시장 심리. ∙ 3~5줄)
 * (어려운 용어 설명)
 ○ (키워드) 오늘 주인이 알아야 할 이슈와 링의 해석 (2~4개 항목, 각 ∙ 1~2줄)
-□자산 운용 전략
-○ (키워드) 오늘의 운용 방향 한 줄 (비중 조정, 금액 배분, 매수 시점·방법을 수치로)
-∙ (투자 프로필의 목표·위험 성향·투자 가능 금액 기준. 근거 없는 확정 표현 금지, 뻔한 면책 문구 대신 구체적으로)
+□자산 운용 전략 (일일·주간·월간·연간을 반드시 구분해서 네 항목 모두)
+○ (일일 전략) 오늘 할 일 한 줄 (매수·매도·관망, 금액, 가격 조건)
+∙ (시장 필터 통과 여부와 오늘 시장 흐름 근거)
+○ (주간 전략) 이번 주 방향 한 줄 (이번 주 일정 대응, 분할매수 계획)
+∙ (근거와 조건)
+○ (월간 전략) 이번 달 비중·적립 계획 한 줄 (월 투자 가능 금액 기준, 국내·나스닥 배분)
+∙ (근거와 조건)
+○ (연간 전략) 올해·내년 큰 방향 한 줄 (목표 대비 위치, 성장 분야 비중)
+∙ (근거. 투자 프로필의 목표·위험 성향 기준. 근거 없는 확정 표현 금지, 면책 문구 대신 구체적으로)
 * (투자 프로필의 성향에 따른 주의점이나 원칙이 있으면)
+□유망 분야
+○ (분야명) 국내·나스닥을 구분해 지금 관심 가져야 할 분야 한 줄 (국내 1~2개, 나스닥 1~2개)
+∙ 사회 흐름 신호 (기술 전환·정책·설비투자·수주 등, 웹 조사로 확인한 사실과 수치)
+∙ 분야 흐름 수치 (위 [선정 기준 신호]의 분야 흐름 순위에서)
+∙ 단계 판정: 1~2단계면 "관심 목록", 3단계(가격 확인)면 "매수 검토 가능"
 □추천 종목
-○ (종목명) 한 줄 결론 (예: ○ (종목명) 저평가 구간, 분할매수 유지)
-∙ 분야 (어떤 회사·업종인지 구체적으로. 예: 반도체·메모리, 미국 사이버보안)
-∙ 현재가 (반드시 시세를 확인해서)와 추천 근거
-∙ 접근 방법 (매수 시점·금액·분할 방식)과 위험 요인
-∙ (지난 추천 종목이면 성과 점검: 추천가 대비 수익률, 맞았는지 솔직하게, 계속 보유/정리 의견)
-  → 종목마다 ○ 하나씩. 지난 추천 종목 점검 + 새 추천(1년 안에 성장할 종목 포함) 1~3개.
+○ (종목명) 한 줄 결론 (예: ○ (종목명) 기준 부합, 시장 필터 회복 시 분할매수)
+∙ 분야·시장 (국내/나스닥, 어떤 회사·업종인지 구체적으로)
+∙ 현재가 (반드시 시세를 확인해서)와 선정 기준 부합 근거 (신호 표의 수치: 6개월·12개월 상승률, 신고가 근접, 200일선, 분야 흐름)
+∙ 접근 방법 (매수 시점·금액·분할 방식, 손절 기준)과 위험 요인
+  → 종목마다 ○ 하나씩. 새 추천 1~3개. 반드시 위 선정 기준에 맞춰 고를 것: 기준 점수 상위 종목을 우선 검토하고,
+    표 밖의 종목이면 어떤 기준을 충족하는지 수치로 밝힐 것. 시장 필터 미통과 시장의 종목은 "신규 매수 보류,
+    관심 목록"으로 표시하고 매수 재개 조건(예: 지수가 50일선 회복)을 적을 것.
+□추천 성과 검토 (검토 대상이나 판단 검증 대상이 있을 때만)
+○ (종목명) 추천 1주 뒤 수익률과 판정 한 줄
+∙ 판정은 셋 중 하나: "상승 - 기준 유효" / "하락 - 기준 문제"(선정 기준의 어느 항목이 틀렸는지) / "하락 - 일시적"(근거: 시장 전체 하락, 일회성 뉴스 등)
+∙ (판단 검증 대상이면) 1주 전 링의 판정이 맞았는지 솔직하게: 맞음/틀림과 이유
+○ (주간 총평) (월요일이거나 [추천 성과 통계]에 주간 통계가 있을 때) 지난주 적중률, 판정 정확도, 선정 기준 수정이 필요한지
+□초안 기준 월간 점검 (위 [초안 모의 포트폴리오] 자료가 있을 때만)
+○ (국내) 이번 달 초안 종목과 지난달 성적 한 줄
+○ (나스닥) 이번 달 초안 종목과 지난달 성적 한 줄
+∙ (지수 대비 성적과 원인, 기준 유지·수정 의견)
 □재테크 방안
 ○ (키워드) 재테크 팁 1개 (IRP·ISA·연금저축 절세, CMA·파킹통장, 환율 대응 등. 매일 같은 팁 반복 금지)
 □향후 주요 사건
@@ -282,9 +329,14 @@ PROMPT = """너는 "링"이다. 사용자(주인)의 비서이자 "자산매니�
 [맨 마지막 줄 - 기록용, 주인에게는 보이지 않게 잘라냄]
 오늘 새로 추천한 종목/ETF를 Yahoo Finance 기호로 한 줄에 적어라 (국내 코스피 .KS, 코스닥 .KQ, 미국은 기호 그대로).
 형식: 추천기록: 이름=기호; 이름=기호      (새 추천이 없으면: 추천기록: 없음)
+[1주 성과 검토 대상]이 있으면 그 다음 줄에: 검토기록: 기호=판정 - 이유; 기호=판정 - 이유
+  (판정은 상승 / 기준문제 / 일시적 중 하나. 예: 검토기록: 005930.KS=일시적 - 반도체 업종 전체 하락)
+[판단 검증 대상]이 있으면 그 다음 줄에: 판단검증: 기호=맞음 - 이유; 기호=틀림 - 이유
 """
 
 PICK_LINE = re.compile(r"^\s*추천기록\s*:\s*(.*)$", re.M)
+REVIEW_LINE = re.compile(r"^\s*검토기록\s*:\s*(.*)$", re.M)
+META_LINE = re.compile(r"^\s*판단검증\s*:\s*(.*)$", re.M)
 
 
 def yahoo_price(symbol: str) -> float | None:
@@ -349,6 +401,127 @@ def take_picks(text: str, today: datetime, save: bool) -> str:
     return body
 
 
+def yahoo_close_after(symbol: str, day: datetime) -> tuple[str, float] | None:
+    """day 이후 첫 거래일 종가 (추천 1주 뒤 가격)."""
+    try:
+        url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+               + urllib.parse.quote(symbol) + "?range=6mo&interval=1d")
+        res = json.loads(eb.http_get(url))["chart"]["result"][0]
+        closes = res["indicators"]["quote"][0]["close"]
+        for ts, c in zip(res["timestamp"], closes):
+            d = datetime.fromtimestamp(ts, KST)
+            if d.date() >= day.date() and c is not None:
+                return d.strftime("%Y-%m-%d"), float(c)
+    except Exception as e:
+        log(f"1주 뒤 시세 확인 실패 {symbol}: {e!r}")
+    return None
+
+
+def review_inputs(today: datetime) -> dict:
+    """1주 성과 검토 대상, 판단 검증 대상, 통계."""
+    picks = load_picks()
+    cut = (today - timedelta(days=7)).strftime("%Y-%m-%d")
+    due, meta, now_price = [], [], {}
+    for n, p in enumerate(picks):
+        if p.get("week") or p["date"] > cut or not p.get("price"):
+            continue
+        after = yahoo_close_after(p["symbol"], datetime.strptime(p["date"], "%Y-%m-%d") + timedelta(days=7))
+        if not after:
+            continue
+        ret = (after[1] - p["price"]) / p["price"] * 100
+        due.append({"i": n, "symbol": p["symbol"], "week_date": after[0], "week_price": after[1], "ret": round(ret, 2)})
+    for n, p in enumerate(picks):
+        w = p.get("week") or {}
+        if w.get("verdict") in ("상승", "기준문제", "일시적") and not w.get("meta") and w["date"] <= cut:
+            sym = p["symbol"]
+            if sym not in now_price:
+                now_price[sym] = yahoo_price(sym)
+            cur = now_price[sym]
+            if cur:
+                meta.append({"i": n, "line": f"- {p['name']}({sym}) {w['date']} 판정 '{w['verdict']} - {w.get('reason', '')}' "
+                                             f"| 판정일 {w['price']:,.2f} → 현재 {cur:,.2f} ({(cur - w['price']) / w['price'] * 100:+.2f}%)"})
+    due_txt = "\n".join(f"- {picks[d['i']]['date']} {picks[d['i']]['name']}({d['symbol']}) 추천가 {picks[d['i']]['price']:,.2f} → "
+                        f"{d['week_date']} {d['week_price']:,.2f} ({d['ret']:+.2f}%)" for d in due) or "(없음)"
+    meta_txt = "\n".join(m["line"] for m in meta) or "(없음)"
+    # 통계: 지금까지 1주 성과와 판정 정확도 (월요일에는 지난 7일 주간 통계도)
+    done = [p["week"] for p in picks if p.get("week")]
+    stats = []
+    if done:
+        up = sum(1 for w in done if w["ret"] > 0)
+        stats.append(f"- 누적: 1주 뒤 상승 {up}/{len(done)}건, 평균 {sum(w['ret'] for w in done) / len(done):+.2f}%")
+        m = [w["meta"] for w in done if w.get("meta")]
+        if m:
+            stats.append(f"- 판정 정확도: 맞음 {sum(1 for x in m if x['result'] == '맞음')}/{len(m)}건")
+        bad = [w for w in done if w.get("verdict") == "기준문제"]
+        if bad:
+            stats.append("- 최근 '기준 문제' 판정: " + "; ".join(w.get("reason", "") for w in bad[-5:]))
+    if today.weekday() == 0:
+        wk = (today - timedelta(days=7)).strftime("%Y-%m-%d")
+        last = [w for w in done if w["date"] >= wk]
+        stats.append(f"- 오늘은 월요일: 주간 총평 작성. 지난 7일 검토 {len(last)}건, 상승 {sum(1 for w in last if w['ret'] > 0)}건")
+    return {"due": due, "meta": meta, "due_txt": due_txt, "meta_txt": meta_txt,
+            "stats_txt": "\n".join(stats) or "(아직 검토 기록 없음)"}
+
+
+def _parse_pairs(raw: str) -> dict[str, tuple[str, str]]:
+    out = {}
+    for item in raw.split(";"):
+        if "=" not in item:
+            continue
+        sym, rest = (s.strip() for s in item.split("=", 1))
+        verdict, _, reason = rest.partition("-")
+        out[sym] = (verdict.strip().replace(" ", ""), reason.strip())
+    return out
+
+
+def take_reviews(text: str, today: datetime, rv: dict, save: bool) -> str:
+    """'검토기록:'·'판단검증:' 줄을 떼어 내 picks.json에 저장하고, 그 줄을 뺀 본문을 돌려준다."""
+    r = REVIEW_LINE.search(text)
+    m = META_LINE.search(text)
+    body = META_LINE.sub("", REVIEW_LINE.sub("", text)).rstrip()
+    if not save or not (rv["due"] or rv["meta"]):
+        return body
+    picks = load_picks()
+    verdicts = _parse_pairs(r.group(1)) if r else {}
+    for d in rv["due"]:
+        v, why = verdicts.get(d["symbol"], ("미판정", ""))
+        if v not in ("상승", "기준문제", "일시적"):
+            v = "미판정"
+        picks[d["i"]]["week"] = {"date": today.strftime("%Y-%m-%d"), "week_date": d["week_date"],
+                                 "price": d["week_price"], "ret": d["ret"], "verdict": v, "reason": why}
+        log(f"1주 검토: {d['symbol']} {d['ret']:+.2f}% {v}")
+    checks = _parse_pairs(m.group(1)) if m else {}
+    for x in rv["meta"]:
+        sym = picks[x["i"]]["symbol"]
+        if sym in checks and checks[sym][0] in ("맞음", "틀림"):
+            picks[x["i"]]["week"]["meta"] = {"date": today.strftime("%Y-%m-%d"), "result": checks[sym][0], "reason": checks[sym][1]}
+            log(f"판단 검증: {sym} {checks[sym][0]}")
+    PICKS.write_text(json.dumps(picks, ensure_ascii=False, indent=1), encoding="utf-8")
+    return body
+
+
+def strategy_inputs(today: datetime, state: dict) -> tuple[str, str]:
+    """선정 기준 신호, (매달 첫 브리핑이면) 초안 모의 포트폴리오 점검."""
+    sig = []
+    for mk in ("KR", "US"):
+        try:
+            sig.append(sg.daily_signals(mk))
+        except Exception as e:
+            log(f"선정 기준 신호 실패 {mk}: {e!r}")
+    monthly = ""
+    ym = today.strftime("%Y-%m")
+    if ym >= DRAFT_START and state.get("draft_month") != ym:
+        parts = []
+        for mk in ("KR", "US"):
+            try:
+                parts.append(sg.monthly_draft(mk, today))
+            except Exception as e:
+                log(f"초안 월간 점검 실패 {mk}: {e!r}")
+        if parts:
+            monthly = "\n[초안 모의 포트폴리오 (이번 달 첫 브리핑: □초안 기준 월간 점검 작성)]\n" + "\n".join(parts) + "\n"
+    return "\n\n".join(sig) or "(신호 계산 실패 - 웹 검색으로 기준을 직접 확인할 것)", monthly
+
+
 def investor_flows() -> str:
     """네이버 증권: 코스피·코스닥 투자자별 순매수 (억원)."""
     lines = []
@@ -405,9 +578,24 @@ def brief(send_at: str | None, dry_run: bool) -> int:
     except Exception as e:
         log(f"그래프 만들기 실패: {e!r}")
 
+    state = load_state()
+    signals, monthly_block = strategy_inputs(now, state)
+    try:
+        rv = review_inputs(now)
+    except Exception as e:
+        log(f"추천 성과 검토 자료 실패: {e!r}")
+        rv = {"due": [], "meta": [], "due_txt": "(없음)", "meta_txt": "(없음)", "stats_txt": "(확인 실패)"}
+    log(f"선정 기준 신호 {len(signals)}자, 1주 검토 {len(rv['due'])}건, 판단 검증 {len(rv['meta'])}건, "
+        f"월간 점검 {'있음' if monthly_block else '없음'}")
+
     title =f"{now.month}.{now.day}일 아침 경제 브리핑 보고"
     prompt = PROMPT.format(
         profile=PROFILE.read_text(encoding="utf-8") if PROFILE.exists() else "(프로필 없음)",
+        signals=signals,
+        review_due=rv["due_txt"],
+        meta_due=rv["meta_txt"],
+        review_stats=rv["stats_txt"],
+        monthly_block=monthly_block,
         picks=picks_report(now),
         feedback=read_feedback(),
         history=recent_history(now),
@@ -417,7 +605,12 @@ def brief(send_at: str | None, dry_run: bool) -> int:
     report = None  # 양식에 맞춘 한글 파일
     try:
         t0 = time.time()
-        raw = take_picks(ask_claude(prompt), now, save=not dry_run)
+        raw = take_reviews(ask_claude(prompt), now, rv, save=not dry_run)
+        raw = take_picks(raw, now, save=not dry_run)
+        if monthly_block and not dry_run:
+            st = load_state()
+            st["draft_month"] = now.strftime("%Y-%m")
+            save_state(st)
         lines = raw.strip().splitlines()
         if lines and "브리핑" in lines[0]:
             lines = lines[1:]
