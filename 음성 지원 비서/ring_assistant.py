@@ -167,7 +167,8 @@ CLIPS_DIR = os.path.join(HERE, "models", "clips")  # 짧은 소리 녹음 (기�
 CLIPS_KEEP = 200
 
 
-RING_VOWELS = (11, 16, 18, 19, 20)  # ㅚ ㅟ ㅡ ㅢ ㅣ
+RING_VOWELS = (16, 19, 20)  # ㅟ ㅢ ㅣ (2026-12-12: ㅚ·ㅡ 빼서 '은/는/능' 같은 말소리에 안 켜지게)
+INFER_CALL = False  # 2026-12-12 끔: "지저분해" 같은 혼잣말에 켜짐 (못 알아들은 소리 + 지시어 → 호출로 추정하던 기능)
 VOSK_LONG_SEC = 4.0  # 이보다 긴 소리(노래·대화)는 "링 링"처럼 여러 번 부른 경우만 인정
 
 
@@ -179,7 +180,7 @@ def is_ring_syllable(ch: str) -> bool:
     if not 0 <= code < 11172:
         return False
     initial, vowel = code // 588, (code % 588) // 28
-    return initial in (2, 5, 11) and vowel in RING_VOWELS
+    return initial in (2, 5) and vowel in RING_VOWELS  # 초성 ㄹ/ㄴ만 (ㅇ 빼서 '읒/잇/읜' 제외)
 
 
 def looks_like_ring(alternatives, sec: float = 0.0) -> bool:
@@ -187,14 +188,16 @@ def looks_like_ring(alternatives, sec: float = 0.0) -> bool:
     - 짧은 소리: 3글자 이하이고 첫 글자가 '링'처럼 들림 ("링", "링아", "링 나와")
     - 모든 글자가 '링'처럼 들림 ("링 링 링" 연달아 부른 경우)
     - 4초 넘는 긴 소리는 '링'처럼 들린 글자가 2개 이상 연달아 있을 때만"""
-    texts = ["".join(a.split()) for a in alternatives if a.strip()][:1]
-    if not texts:
+    # 2026-12-12: 부르지 않았는데 켜지는 일이 많아 엄격하게 바꿈 —
+    # 1·2순위 후보가 둘 다 '링'처럼 들려야 하고, 한 글자("링") 또는 전부 '링' 같은 글자("링 링")만 인정
+    texts = ["".join(a.split()) for a in alternatives][:2]
+    if len(texts) < 2:
         return False
-    t = texts[0]
-    repeated = 2 <= len(t) <= 6 and all(is_ring_syllable(c) for c in t)
-    if sec > VOSK_LONG_SEC:
-        return repeated
-    return (len(t) <= VOSK_MAX_SYLL and is_ring_syllable(t[0])) or repeated
+
+    def ok(t: str) -> bool:
+        return (len(t) == 1 and is_ring_syllable(t)) or (2 <= len(t) <= 6 and all(is_ring_syllable(c) for c in t))
+
+    return ok(texts[0]) and ok(texts[1])
 
 
 def save_clip(raw: bytes, label: str):
@@ -1029,7 +1032,7 @@ def main():
                 speak(phrases.reply("dictate"))
                 dictating, last_dictation = True, time.time()
                 continue
-            if kind is None and args.mode == "terminal" and time.time() - unclear_at <= UNCLEAR_WINDOW_SEC:
+            if INFER_CALL and kind is None and args.mode == "terminal" and time.time() - unclear_at <= UNCLEAR_WINDOW_SEC:
                 # 바로 전에 못 알아들은 짧은 소리 + 지시로 끝나는 말 → "링"이 묻힌 것으로 봄
                 pending.append(heard)
                 if phrases.is_command(heard):
